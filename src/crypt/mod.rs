@@ -75,6 +75,10 @@ pub enum CryptographyError {
     #[error(transparent)]
     InvalidPadding(#[from] cipher::block_padding::Error),
 
+    /// The ciphertext length is not a whole number of cipher blocks
+    #[error("ciphertext length is not a whole number of cipher blocks")]
+    InvalidCiphertextLength,
+
     /// Errors related to the Argon2 key derivation function
     #[error(transparent)]
     Argon2(#[from] argon2::Error),

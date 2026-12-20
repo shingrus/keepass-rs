@@ -28,6 +28,9 @@ struct KDBX3Header {
     body_start: usize,
 }
 
+/// The length of the stream start bytes in the outer header
+const STREAM_START_LEN: usize = 32;
+
 fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError> {
     let mut outer_cipher: Option<OuterCipherConfig> = None;
     let mut compression: Option<CompressionConfig> = None;
@@ -103,7 +106,18 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
             8 => protected_stream_key = Some(entry_buffer.to_vec()),
 
             // STREAMSTARTBYTES - First bytes of decrypted payload (to check correct decryption)
-            9 => stream_start = Some(entry_buffer.to_vec()),
+            9 => {
+                // The key check compares this many bytes of plaintext. A shorter value would make
+                // the check weaker (or, if empty, vacuous).
+                if entry_buffer.len() != STREAM_START_LEN {
+                    return Err(Kdbx3OuterHeaderError::InvalidFieldLength {
+                        field_type: entry_type,
+                        field_size: entry_length,
+                        expected_field_size: STREAM_START_LEN,
+                    });
+                }
+                stream_start = Some(entry_buffer.to_vec());
+            }
 
             // INNERRANDOMSTREAMID - specifies which cipher suite
             //                       to use for decrypting the inner protected values
@@ -177,6 +191,19 @@ pub enum Kdbx3OuterHeaderError {
     #[error("Outer header is missing {0}")]
     IncompleteOuterHeader(&'static str),
 
+    /// A header field has a length that is not valid for its type
+    #[error("Outer header field of type {field_type} has invalid length {field_size}, expected {expected_field_size}")]
+    InvalidFieldLength {
+        /// The type of the field that has an invalid length
+        field_type: u8,
+
+        /// The actual length of the field as read from the database
+        field_size: usize,
+
+        /// The expected length of the field
+        expected_field_size: usize,
+    },
+
     /// Encountered an unexpected end of file while reading the outer header
     #[error("Unexpected end of file while reading outer header")]
     UnexpectedEof,
@@ -193,6 +220,52 @@ pub(crate) fn parse_kdbx3(data: &[u8], db_key: &DatabaseKey) -> Result<Database,
     db.config = config;
 
     Ok(db)
+}
+
+fn corrupt_payload(reason: &'static str) -> DatabaseOpenError {
+    DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::CorruptPayload(reason)))
+}
+
+/// Decrypt the encrypted KDBX3 payload and check the key using the header's stream start bytes.
+///
+/// 1. All complete cipher blocks are decrypted without removing padding.
+/// 2. The leading plaintext is compared with `stream_start`; a mismatch means the key is wrong
+///    ([`DatabaseKeyError::IncorrectKey`]).
+/// 3. Only once the key is proven right is the file's integrity examined: a ciphertext that is
+///    too short to hold the stream start bytes is [`DatabaseOpenError::UnexpectedEof`], while one
+///    that is not a whole number of blocks or has invalid padding is
+///    [`Kdbx3OpenError::CorruptPayload`].
+fn decrypt_payload(
+    cipher: &mut dyn Cipher,
+    payload_encrypted: &[u8],
+    stream_start: &[u8],
+) -> Result<Vec<u8>, DatabaseOpenError> {
+    let block_size = cipher.block_size().max(1);
+
+    // Only whole blocks can be decrypted. Any trailing partial block is a sign of a damaged file,
+    // which is reported only after the key has been checked.
+    let whole_blocks_len = payload_encrypted.len() - payload_encrypted.len() % block_size;
+    let (whole_blocks, tail) = payload_encrypted.split_at(whole_blocks_len);
+
+    let mut payload = cipher.decrypt_raw(whole_blocks)?;
+
+    // Check if we decrypted correctly
+    let payload_start = payload
+        .get(..stream_start.len())
+        .ok_or(DatabaseOpenError::UnexpectedEof)?;
+    if payload_start != stream_start {
+        return Err(DatabaseKeyError::IncorrectKey.into());
+    }
+
+    // The key is correct: anything wrong from here on is a damaged file.
+    if !tail.is_empty() {
+        return Err(corrupt_payload("length is not a whole number of cipher blocks"));
+    }
+    cipher
+        .unpad(&mut payload)
+        .map_err(|_| corrupt_payload("invalid padding"))?;
+
+    Ok(payload)
 }
 
 /// Open and decrypt a KeePass KDBX3 database from a source and a password
@@ -237,19 +310,17 @@ pub(crate) fn decrypt_kdbx3(
 
     let master_key = calculate_sha256(&[header.master_seed.as_ref(), &transformed_key]);
 
-    // Decrypt payload
-    let payload = config
-        .outer_cipher_config
-        .get_cipher(&master_key, header.outer_iv.as_ref())?
-        .decrypt(payload_encrypted)?;
-
-    // Check if we decrypted correctly
-    let payload_start = payload
-        .get(0..header.stream_start.len())
-        .ok_or(DatabaseOpenError::UnexpectedEof)?;
-    if payload_start != header.stream_start.as_slice() {
-        return Err(DatabaseKeyError::IncorrectKey.into());
-    }
+    // Decrypt the payload and check the key. The key is checked against the stream start bytes
+    // *before* the padding is removed: the first plaintext blocks of a CBC stream do not depend
+    // on the end of the file, so a damaged or truncated file must not be mistaken for a wrong key
+    // (and a wrong key must not be mistaken for a damaged file).
+    let payload = decrypt_payload(
+        &mut *config
+            .outer_cipher_config
+            .get_cipher(&master_key, header.outer_iv.as_ref())?,
+        payload_encrypted,
+        &header.stream_start,
+    )?;
 
     let mut buf = Vec::new();
 
@@ -318,7 +389,255 @@ pub enum Kdbx3OpenError {
     #[error("block hash mismatch at block index {0}")]
     BlockHashMismatch(usize),
 
+    /// The encrypted payload is damaged although the key is correct, e.g. because the file was
+    /// truncated or altered. The reason is a short description of what is wrong.
+    #[error("the encrypted payload is damaged: {0}")]
+    CorruptPayload(&'static str),
+
     /// Errors related to parsing the inner XML database of the KDBX3 file
     #[error(transparent)]
     Xml(#[from] crate::format::xml_db::ParseXmlError),
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::crypt::ciphers::Cipher;
+
+    use cipher::{block_padding::Pkcs7, BlockModeEncrypt, KeyIvInit};
+    use hex_literal::hex;
+
+    const PASSWORD: &str = "kdbx3 test password";
+    const STREAM_START: [u8; 32] = [0x5A; 32];
+    const MASTER_SEED: [u8; 32] = [1; 32];
+    const TRANSFORM_SEED: [u8; 32] = [2; 32];
+    const OUTER_IV: [u8; 16] = [3; 16];
+    const ROUNDS: u64 = 3;
+
+    fn key() -> DatabaseKey {
+        DatabaseKey::new().with_password(PASSWORD)
+    }
+
+    fn master_key(db_key: &DatabaseKey) -> Vec<u8> {
+        let elements = db_key.get_key_elements().unwrap();
+        let elements: Vec<&[u8]> = elements.iter().map(|v| &v[..]).collect();
+        let composite = calculate_sha256(&elements);
+        let transformed = KdfConfig::Aes { rounds: ROUNDS }
+            .get_kdf_seeded(&TRANSFORM_SEED)
+            .transform_key(&composite)
+            .unwrap();
+        calculate_sha256(&[&MASTER_SEED[..], &transformed]).to_vec()
+    }
+
+    /// Build a KDBX3 file (no compression, no inner cipher) with the given outer cipher whose
+    /// payload holds `content`
+    fn build(outer: &OuterCipherConfig, content: &[u8]) -> Vec<u8> {
+        build_with_stream_start_field(outer, content, &STREAM_START)
+    }
+
+    /// Like [`build`], but the stream start bytes field of the header holds `stream_start_field`
+    /// (the payload still starts with the proper `STREAM_START`)
+    fn build_with_stream_start_field(
+        outer: &OuterCipherConfig,
+        content: &[u8],
+        stream_start_field: &[u8],
+    ) -> Vec<u8> {
+        let (cipher_id, iv): ([u8; 16], &[u8]) = match outer {
+            OuterCipherConfig::AES256 => (hex!("31c1f2e6bf714350be5805216afc5aff"), &OUTER_IV),
+            OuterCipherConfig::Twofish => (hex!("ad68f29f576f4bb9a36ad47af965346c"), &OUTER_IV),
+            OuterCipherConfig::ChaCha20 => (hex!("d6038a2b8b6f4cb5a524339a31dbb59a"), &OUTER_IV[..12]),
+        };
+
+        let mut file = Vec::new();
+        // KDBX signature and version 3.1
+        file.extend_from_slice(&[
+            0x03, 0xd9, 0xa2, 0x9a, 0x67, 0xfb, 0x4b, 0xb5, 0x01, 0x00, 0x03, 0x00,
+        ]);
+        let mut field = |id: u8, data: &[u8]| {
+            file.push(id);
+            file.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            file.extend_from_slice(data);
+        };
+        field(2, &cipher_id);
+        field(3, &0u32.to_le_bytes()); // no compression
+        field(4, &MASTER_SEED);
+        field(5, &TRANSFORM_SEED);
+        field(6, &ROUNDS.to_le_bytes());
+        field(7, iv);
+        field(8, &[4; 32]);
+        field(9, stream_start_field);
+        field(10, &0u32.to_le_bytes()); // no inner cipher
+        field(0, &[0x0d, 0x0a, 0x0d, 0x0a]);
+
+        // plaintext payload: stream start bytes, one data block, the terminating block
+        let mut plain = STREAM_START.to_vec();
+        plain.extend_from_slice(&0u32.to_le_bytes());
+        plain.extend_from_slice(&calculate_sha256(&[content]));
+        plain.extend_from_slice(&(content.len() as u32).to_le_bytes());
+        plain.extend_from_slice(content);
+        plain.extend_from_slice(&1u32.to_le_bytes());
+        plain.extend_from_slice(&[0; 32]);
+        plain.extend_from_slice(&0u32.to_le_bytes());
+
+        let master = master_key(&key());
+        let encrypted = match outer {
+            OuterCipherConfig::AES256 => cbc::Encryptor::<aes::Aes256>::new_from_slices(&master, iv)
+                .unwrap()
+                .encrypt_padded_vec::<Pkcs7>(&plain),
+            OuterCipherConfig::Twofish => cbc::Encryptor::<twofish::Twofish>::new_from_slices(&master, iv)
+                .unwrap()
+                .encrypt_padded_vec::<Pkcs7>(&plain),
+            OuterCipherConfig::ChaCha20 => {
+                let mut c = crate::crypt::ciphers::ChaCha20Cipher::new_key_iv(&master, iv).unwrap();
+                c.decrypt(&plain).unwrap() // stream cipher: decrypt == encrypt
+            }
+        };
+        file.extend_from_slice(&encrypted);
+        file
+    }
+
+    fn outer_ciphers() -> [OuterCipherConfig; 3] {
+        [
+            OuterCipherConfig::AES256,
+            OuterCipherConfig::Twofish,
+            OuterCipherConfig::ChaCha20,
+        ]
+    }
+
+    fn is_key_error(e: &DatabaseOpenError) -> bool {
+        matches!(e, DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey))
+    }
+
+    #[test]
+    fn all_outer_ciphers_round_trip() {
+        let content = b"<KeePassFile>some xml content of arbitrary length</KeePassFile>";
+        for outer in outer_ciphers() {
+            let file = build(&outer, content);
+            let (config, _, xml) = decrypt_kdbx3(&file, &key()).unwrap();
+            assert_eq!(config.outer_cipher_config, outer);
+            assert_eq!(xml, content, "{:?}", outer);
+        }
+    }
+
+    #[test]
+    fn all_outer_ciphers_report_wrong_key() {
+        for outer in outer_ciphers() {
+            let file = build(&outer, b"content");
+            for i in 0..50 {
+                let wrong = DatabaseKey::new().with_password(&format!("wrong {}", i));
+                match decrypt_kdbx3(&file, &wrong).map(|_| ()) {
+                    Err(e) if is_key_error(&e) => {}
+                    other => panic!(
+                        "{:?} password {}: expected IncorrectKey, got {:?}",
+                        outer, i, other
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_outer_ciphers_report_damage_with_correct_key() {
+        for outer in outer_ciphers() {
+            let file = build(
+                &outer,
+                b"some content to be damaged, long enough for a few blocks",
+            );
+            let n = file.len();
+            let body = parse_outer_header(&file).unwrap().body_start;
+
+            let mut damaged: Vec<(String, Vec<u8>)> = Vec::new();
+            for cut in [1usize, 5, 16, 17, 40] {
+                damaged.push((format!("truncated by {}", cut), file[..n - cut].to_vec()));
+            }
+            damaged.push(("truncated to half".into(), file[..body + (n - body) / 2].to_vec()));
+            damaged.push(("truncated to stream start".into(), file[..body + 32].to_vec()));
+            damaged.push(("truncated into stream start".into(), file[..body + 20].to_vec()));
+            damaged.push(("empty payload".into(), file[..body].to_vec()));
+            // The terminating block's hash is not checked by the format, so for the stream
+            // cipher only flips in the length field or the data are detectable. In CBC a flip
+            // garbles a whole block, so the last blocks are covered as well.
+            let mut positions = vec![n - 1, body + 32 + 45];
+            if outer != OuterCipherConfig::ChaCha20 {
+                positions.extend([n - 16, n - 17, body + (n - body) / 2]);
+            }
+            for pos in positions {
+                let mut f = file.clone();
+                f[pos] ^= 0x40;
+                damaged.push((format!("byte {} flipped", pos), f));
+            }
+
+            for (what, data) in damaged {
+                match decrypt_kdbx3(&data, &key()) {
+                    Ok(_) => panic!("{:?} {}: damaged file opened", outer, what),
+                    Err(e) if is_key_error(&e) => panic!("{:?} {}: reported as wrong key", outer, what),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Damaged padding with a proven key is a damaged file, not a wrong key
+    #[test]
+    fn cbc_padding_errors_are_not_key_errors() {
+        for outer in [OuterCipherConfig::AES256, OuterCipherConfig::Twofish] {
+            let mut file = build(&outer, b"content");
+            // The plaintext is the 32 stream start bytes, a 4 + 32 + 4 byte block header, 7 bytes
+            // of content and a 40 byte terminating block, followed by padding: 119 bytes, so 9
+            // bytes of padding in the last block. Flipping the lowest bit of the last byte of the
+            // second to last ciphertext block flips the lowest bit of the last padding byte
+            // (CBC), which makes the padding invalid regardless of the cipher.
+            let n = file.len();
+            file[n - 17] ^= 0x01;
+            let res = decrypt_kdbx3(&file, &key()).map(|_| ());
+            assert!(
+                matches!(
+                    res,
+                    Err(DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(
+                        Kdbx3OpenError::CorruptPayload("invalid padding")
+                    )))
+                ),
+                "{:?}: unexpected result {:?}",
+                outer,
+                res
+            );
+        }
+    }
+
+    #[test]
+    fn stream_start_must_be_32_bytes() {
+        for outer in outer_ciphers() {
+            for bad in [&[][..], &[0x5A][..], &STREAM_START[..31], &[0x5A; 33][..]] {
+                let file = build_with_stream_start_field(&outer, b"content", bad);
+                let res = decrypt_kdbx3(&file, &key()).map(|_| ());
+                match res {
+                    Err(DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(
+                        Kdbx3OpenError::OuterHeader(Kdbx3OuterHeaderError::InvalidFieldLength {
+                            field_type: 9,
+                            field_size,
+                            expected_field_size: 32,
+                        }),
+                    ))) => assert_eq!(field_size, bad.len()),
+                    other => panic!(
+                        "{:?} stream start of {} bytes: unexpected result {:?}",
+                        outer,
+                        bad.len(),
+                        other
+                    ),
+                }
+                // also with a wrong key: the header is rejected before any key check
+                let wrong = DatabaseKey::new().with_password("wrong");
+                assert!(
+                    matches!(
+                        decrypt_kdbx3(&file, &wrong).map(|_| ()),
+                        Err(DatabaseOpenError::Format(_))
+                    ),
+                    "{:?} {}",
+                    outer,
+                    bad.len()
+                );
+            }
+        }
+    }
 }

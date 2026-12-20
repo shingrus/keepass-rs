@@ -391,14 +391,11 @@ fn parse_entries(
     Ok(())
 }
 
-pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
-    let header = KDBHeader::try_from(data)?;
-    let version = DatabaseVersion::KDB(header.subversion as u16);
-
-    // Rest of file after header is payload
-    let payload_encrypted = data.get(HEADER_SIZE..).ok_or(DatabaseOpenError::UnexpectedEof)?;
-
-    // derive master key from composite key, transform_seed, transform_rounds and master_seed
+/// Derive the master key from the composite key, transform seed, transform rounds and master seed
+fn derive_master_key(
+    header: &KDBHeader,
+    db_key: &DatabaseKey,
+) -> Result<(Vec<u8>, KdfConfig), DatabaseOpenError> {
     let key_elements = db_key.get_key_elements()?;
     let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
     let composite_key = if key_elements.len() == 1 {
@@ -420,7 +417,19 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
         .get_kdf_seeded(&header.transform_seed)
         .transform_key(&composite_key)?;
 
-    let master_key = calculate_sha256(&[&header.master_seed, &transformed_key]);
+    let master_key = calculate_sha256(&[&header.master_seed, &transformed_key]).to_vec();
+
+    Ok((master_key, kdf_config))
+}
+
+pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
+    let header = KDBHeader::try_from(data)?;
+    let version = DatabaseVersion::KDB(header.subversion as u16);
+
+    // Rest of file after header is payload
+    let payload_encrypted = data.get(HEADER_SIZE..).ok_or(DatabaseOpenError::UnexpectedEof)?;
+
+    let (master_key, kdf_config) = derive_master_key(&header, db_key)?;
 
     let outer_cipher_config = if header.flags & 2 != 0 {
         OuterCipherConfig::AES256
@@ -434,18 +443,19 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
 
     // Decrypt payload
     #[allow(clippy::expect_used)] // master key is fixed-length, should never fail
-    let payload_padded = outer_cipher_config
+    let mut cipher = outer_cipher_config
         .get_cipher(&master_key, header.encryption_iv.as_ref())
-        .expect("Database key correctly derived")
-        .decrypt(payload_encrypted)?;
+        .expect("Database key correctly derived");
+    let mut payload_padded = cipher.decrypt_raw(payload_encrypted)?;
 
-    let padlen = payload_padded
-        .last()
-        .copied()
-        .ok_or(DatabaseOpenError::UnexpectedEof)? as usize;
-    let payload = payload_padded
-        .get(..payload_padded.len() - padlen)
-        .ok_or(DatabaseOpenError::UnexpectedEof)?;
+    // KDB has no way to check the key other than the hash over the payload (below), which
+    // can only be computed once the padding is removed. A wrong key almost always produces
+    // invalid padding, and a damaged file is indistinguishable from a wrong key here, so
+    // invalid padding is reported as a wrong key, like a hash mismatch.
+    if cipher.unpad(&mut payload_padded).is_err() {
+        return Err(DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey));
+    }
+    let payload = payload_padded.as_slice();
 
     // Check if we decrypted correctly
     let hash = calculate_sha256(&[payload]);
@@ -534,4 +544,266 @@ pub enum KdbOpenError {
     /// The database is encrypted with a cipher that is not recognized or supported
     #[error("Invalid fixed cipher ID: {0}")]
     InvalidFixedCipherID(u32),
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::{crypt::CryptographyError, db::GroupRef};
+
+    use cipher::{block_padding::Pkcs7, BlockModeEncrypt, KeyIvInit};
+
+    const FIXTURE: &str = "tests/resources/test_db_kdb_with_password.kdb";
+    const PASSWORD: &str = "foobar";
+
+    // layout of the header, see `KDBHeader`
+    const FLAGS_OFFSET: usize = 8;
+    const CONTENTS_HASH_OFFSET: usize = 56;
+
+    fn fixture() -> Vec<u8> {
+        std::fs::read(FIXTURE).unwrap()
+    }
+
+    fn key() -> DatabaseKey {
+        DatabaseKey::new().with_password(PASSWORD)
+    }
+
+    fn is_incorrect_key<T>(res: &Result<T, DatabaseOpenError>) -> bool {
+        matches!(res, Err(DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey)))
+    }
+
+    /// Everything observable about the database content, in a form that can be compared
+    fn dump(group: GroupRef<'_>, path: &str, out: &mut Vec<String>) {
+        let path = format!("{}/{}", path, group.name);
+        out.push(format!("group {}", path));
+        for entry in group.entries() {
+            out.push(format!(
+                "entry {} {:?} {:?} {:?}",
+                path,
+                entry.get_title(),
+                entry.get_username(),
+                entry.get_password()
+            ));
+        }
+        for sub in group.groups() {
+            dump(sub, &path, out);
+        }
+    }
+
+    fn dump_db(db: &Database) -> Vec<String> {
+        let mut out = Vec::new();
+        dump(db.root(), "", &mut out);
+        out
+    }
+
+    /// Decrypt the fixture's payload, returning the header and the plaintext without padding
+    fn decrypted_fixture() -> (Vec<u8>, Vec<u8>) {
+        let data = fixture();
+        let header = KDBHeader::try_from(&data[..]).unwrap();
+        let (master_key, _) = derive_master_key(&header, &key()).unwrap();
+        let mut cipher = OuterCipherConfig::AES256
+            .get_cipher(&master_key, &header.encryption_iv)
+            .unwrap();
+        let payload = cipher.decrypt(&data[HEADER_SIZE..]).unwrap();
+        (data[..HEADER_SIZE].to_vec(), payload)
+    }
+
+    fn master_key_of(header: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let parsed = KDBHeader::try_from(header).unwrap();
+        let (master_key, _) = derive_master_key(&parsed, &key()).unwrap();
+        (master_key, parsed.encryption_iv)
+    }
+
+    /// Build a KDB file from a header (flags and contents hash are replaced) and a plaintext
+    /// payload that is encrypted with `cipher`, padded with PKCS#7 if `pad` is set.
+    fn build(
+        header: &[u8],
+        cipher: &OuterCipherConfig,
+        payload: &[u8],
+        contents_hash: &[u8],
+        pad: bool,
+    ) -> Vec<u8> {
+        use cipher::block_padding::NoPadding;
+
+        let mut file = header.to_vec();
+        let cipher_flag: u32 = match cipher {
+            OuterCipherConfig::AES256 => 2,
+            OuterCipherConfig::Twofish => 8,
+            OuterCipherConfig::ChaCha20 => unreachable!("not a KDB cipher"),
+        };
+        // keep the other flags (e.g. SHA-2) as they are
+        let flags = (LittleEndian::read_u32(&file[FLAGS_OFFSET..]) & !(2 | 8)) | cipher_flag;
+        file[FLAGS_OFFSET..FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
+        file[CONTENTS_HASH_OFFSET..CONTENTS_HASH_OFFSET + 32].copy_from_slice(contents_hash);
+
+        let (master_key, iv) = master_key_of(&file);
+        let encrypted = match (cipher, pad) {
+            (OuterCipherConfig::AES256, true) => {
+                cbc::Encryptor::<aes::Aes256>::new_from_slices(&master_key, &iv)
+                    .unwrap()
+                    .encrypt_padded_vec::<Pkcs7>(payload)
+            }
+            (OuterCipherConfig::AES256, false) => {
+                cbc::Encryptor::<aes::Aes256>::new_from_slices(&master_key, &iv)
+                    .unwrap()
+                    .encrypt_padded_vec::<NoPadding>(payload)
+            }
+            (OuterCipherConfig::Twofish, true) => {
+                cbc::Encryptor::<twofish::Twofish>::new_from_slices(&master_key, &iv)
+                    .unwrap()
+                    .encrypt_padded_vec::<Pkcs7>(payload)
+            }
+            (OuterCipherConfig::Twofish, false) => {
+                cbc::Encryptor::<twofish::Twofish>::new_from_slices(&master_key, &iv)
+                    .unwrap()
+                    .encrypt_padded_vec::<NoPadding>(payload)
+            }
+            _ => unreachable!("not a KDB cipher"),
+        };
+        file.extend_from_slice(&encrypted);
+        file
+    }
+
+    #[test]
+    fn fixture_opens_with_the_right_password() {
+        let db = parse_kdb(&fixture(), &key()).unwrap();
+        assert_eq!(db.config.version, DatabaseVersion::KDB(2));
+        assert_eq!(db.config.outer_cipher_config, OuterCipherConfig::AES256);
+        assert_eq!(db.root().name, "Root");
+        assert_eq!(db.root().groups().count(), 3);
+        let dumped = dump_db(&db);
+        assert_eq!(dumped.iter().filter(|l| l.starts_with("group")).count(), 12);
+        assert_eq!(dumped.iter().filter(|l| l.starts_with("entry")).count(), 5);
+    }
+
+    #[test]
+    fn wrong_passwords_are_incorrect_key() {
+        let data = fixture();
+        for i in 0..64 {
+            let wrong = DatabaseKey::new().with_password(&format!("wrong password {}", i));
+            let res = parse_kdb(&data, &wrong);
+            assert!(is_incorrect_key(&res), "wrong password {}: {:?}", i, res);
+        }
+    }
+
+    /// The same content encrypted with Twofish instead of AES must open to the same database
+    #[test]
+    fn twofish_kdb_opens_like_the_aes_one() {
+        let (header, payload) = decrypted_fixture();
+        let hash = calculate_sha256(&[&payload]);
+        let twofish = build(&header, &OuterCipherConfig::Twofish, &payload, &hash, true);
+
+        // the cipher really changed, the contents did not
+        assert_ne!(&twofish[HEADER_SIZE..], &fixture()[HEADER_SIZE..]);
+        let db = parse_kdb(&twofish, &key()).unwrap();
+        assert_eq!(db.config.outer_cipher_config, OuterCipherConfig::Twofish);
+        assert!(dump_db(&db) == dump_db(&parse_kdb(&fixture(), &key()).unwrap()));
+
+        // and re-encrypting with AES reproduces the fixture's payload byte for byte
+        let aes = build(&header, &OuterCipherConfig::AES256, &payload, &hash, true);
+        assert!(aes == fixture(), "re-encrypted AES file differs from the fixture");
+
+        for i in 0..64 {
+            let wrong = DatabaseKey::new().with_password(&format!("wrong password {}", i));
+            let res = parse_kdb(&twofish, &wrong);
+            assert!(is_incorrect_key(&res), "twofish, wrong password {}: {:?}", i, res);
+        }
+    }
+
+    #[test]
+    fn truncated_payloads_do_not_panic() {
+        let data = fixture();
+        let n = data.len();
+        let mut lengths: Vec<usize> = (0..HEADER_SIZE + 70).collect();
+        lengths.extend((HEADER_SIZE + 70..n).step_by(37));
+        lengths.extend(n - 70..n);
+        for len in lengths {
+            let res = parse_kdb(&data[..len], &key());
+            if len == n {
+                continue;
+            }
+            match res {
+                Ok(_) => panic!("truncated to {} of {} bytes opened", len, n),
+                // an incomplete header
+                Err(DatabaseOpenError::UnexpectedEof) => assert!(len < HEADER_SIZE, "{}", len),
+                // not a whole number of blocks: independent of the key
+                Err(DatabaseOpenError::Cryptography(CryptographyError::InvalidCiphertextLength)) => {
+                    assert_ne!((len - HEADER_SIZE) % 16, 0, "{}", len)
+                }
+                // whole blocks: the padding (or the hash) does not match
+                Err(DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey)) => {
+                    assert_eq!((len - HEADER_SIZE) % 16, 0, "{}", len)
+                }
+                Err(e) => panic!("truncated to {} of {} bytes: unexpected error {:?}", len, n, e),
+            }
+        }
+    }
+
+    #[test]
+    fn crafted_payloads_do_not_panic() {
+        let (header, payload) = decrypted_fixture();
+        let hash = calculate_sha256(&[&payload]);
+
+        for cipher in [OuterCipherConfig::AES256, OuterCipherConfig::Twofish] {
+            // Padding bytes that claim more than the file holds or more than a block: invalid
+            // padding is reported as a wrong key, and nothing underflows
+            for last in [0u8, 1, 17, 0x80, 0xFF] {
+                for len in [16usize, 32, 48] {
+                    let mut raw = vec![0xAB; len];
+                    raw[len - 1] = last;
+                    let file = build(&header, &cipher, &raw, &hash, false);
+                    let res = parse_kdb(&file, &key());
+                    // invalid padding, or valid padding followed by a hash mismatch
+                    assert!(
+                        is_incorrect_key(&res),
+                        "{:?} last byte {} len {}: {:?}",
+                        cipher,
+                        last,
+                        len,
+                        res
+                    );
+                }
+            }
+
+            // empty payload, with and without padding
+            for pad in [true, false] {
+                let file = build(&header, &cipher, &[], &hash, pad);
+                let res = parse_kdb(&file, &key());
+                assert!(
+                    is_incorrect_key(&res),
+                    "{:?} empty payload, pad {}: {:?}",
+                    cipher,
+                    pad,
+                    res
+                );
+            }
+
+            // Valid padding and a valid hash, but the content is garbage: must be an error
+            for garbage in [
+                vec![0xFFu8; 100],
+                vec![0u8; 100],
+                (0..=255u8).collect::<Vec<u8>>(),
+                payload[..payload.len() / 2].to_vec(),
+                payload[1..].to_vec(),
+            ] {
+                let garbage_hash = calculate_sha256(&[&garbage]);
+                let file = build(&header, &cipher, &garbage, &garbage_hash, true);
+                let res = parse_kdb(&file, &key());
+                assert!(
+                    res.is_err() && !is_incorrect_key(&res),
+                    "{:?} garbage payload: {:?}",
+                    cipher,
+                    res
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_hash_with_valid_padding_is_incorrect_key() {
+        let (header, payload) = decrypted_fixture();
+        let file = build(&header, &OuterCipherConfig::AES256, &payload, &[0u8; 32], true);
+        assert!(is_incorrect_key(&parse_kdb(&file, &key())));
+    }
 }
