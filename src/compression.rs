@@ -44,3 +44,52 @@ impl Compression for GZipCompression {
         Ok(res)
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    use flate2::{write::GzEncoder, Compression as Level};
+    use std::io::Write;
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Level::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn gzip_round_trip() {
+        let data = b"some data, some data, some data, some data".to_vec();
+        assert_eq!(GZipCompression.decompress(&gzip(&data)).unwrap(), data);
+    }
+
+    /// Damaged gzip data is an error and never a panic
+    #[test]
+    fn damaged_gzip_is_an_error() {
+        let compressed = gzip(&b"some data, some data, some data, some data".repeat(20));
+
+        // every truncation is an error: the trailer (checksum and length) is missing
+        for len in 0..compressed.len() {
+            assert!(
+                GZipCompression.decompress(&compressed[..len]).is_err(),
+                "prefix of {} bytes",
+                len
+            );
+        }
+
+        // every flipped bit is either detected or harmless, but never a panic
+        for i in 0..compressed.len() {
+            for bit in 0..8 {
+                let mut damaged = compressed.clone();
+                damaged[i] ^= 1 << bit;
+                let _ = GZipCompression.decompress(&damaged);
+            }
+        }
+
+        assert!(GZipCompression.decompress(&[0x1f, 0x8b, 0x08]).is_err());
+        assert!(GZipCompression.decompress(&[0xff; 64]).is_err());
+        assert!(GZipCompression.decompress(&[]).is_err());
+    }
+}

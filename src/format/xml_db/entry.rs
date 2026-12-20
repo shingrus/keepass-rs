@@ -128,10 +128,19 @@ impl Entry {
         target.autotype = self.auto_type.map(|at| at.into());
 
         if let Some(h) = self.history {
+            // The historical versions live inside this entry, whatever UUID they carry in the file
+            // (a file can give them another one, or the one of another entry).
+            let entry_id = target.id();
+
             target.history = Some(crate::db::History { entries: Vec::new() });
 
-            for (i, e) in h.entries.into_iter().enumerate() {
+            for (i, mut e) in h.entries.into_iter().enumerate() {
                 let id = EntryId::from_uuid(e.uuid.0);
+
+                // history entries cannot have their own history: ignore the versions in it
+                if let Some(nested) = e.history.as_mut() {
+                    nested.entries.clear();
+                }
 
                 let mut he = crate::db::Entry::with_id(id, target.parent);
                 he.history = None; // history entries cannot have their own history
@@ -140,7 +149,7 @@ impl Entry {
                     h.entries.push(he);
                 }
 
-                let historical = EntryMut::new_historical(target.database_mut(), id, Some(i));
+                let historical = EntryMut::new_historical(target.database_mut(), entry_id, Some(i));
                 e.xml_to_db_handle(historical, attachments, custom_icons)?;
             }
         }

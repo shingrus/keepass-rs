@@ -2,7 +2,7 @@ use crate::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
     crypt::{calculate_sha256, ciphers::Cipher},
     db::{Database, DatabaseFormatError, DatabaseOpenError},
-    format::DatabaseVersion,
+    format::{get_range, DatabaseVersion},
     key::{DatabaseKey, DatabaseKeyError},
 };
 
@@ -30,6 +30,23 @@ struct KDBX3Header {
 
 /// The length of the stream start bytes in the outer header
 const STREAM_START_LEN: usize = 32;
+
+/// The entry of an outer header field that holds a number of the given width, or an error if the
+/// entry has another length.
+fn fixed_width_field(
+    entry_type: u8,
+    entry_buffer: &[u8],
+    expected_field_size: usize,
+) -> Result<&[u8], Kdbx3OuterHeaderError> {
+    if entry_buffer.len() != expected_field_size {
+        return Err(Kdbx3OuterHeaderError::InvalidFieldLength {
+            field_type: entry_type,
+            field_size: entry_buffer.len(),
+            expected_field_size,
+        });
+    }
+    Ok(entry_buffer)
+}
 
 fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError> {
     let mut outer_cipher: Option<OuterCipherConfig> = None;
@@ -59,14 +76,11 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
 
         let entry_type = *data.get(pos).ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
 
-        let entry_length = data
-            .get((pos + 1)..(pos + 3))
-            .ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
+        let entry_length = get_range(data, pos + 1, 2).ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
         let entry_length: usize = LittleEndian::read_u16(entry_length) as usize;
 
-        let entry_buffer = data
-            .get((pos + 3)..(pos + 3 + entry_length))
-            .ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
+        let entry_buffer =
+            get_range(data, pos + 3, entry_length).ok_or(Kdbx3OuterHeaderError::UnexpectedEof)?;
 
         pos += 3 + entry_length;
 
@@ -87,7 +101,8 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
 
             // COMPRESSIONFLAGS - first byte determines compression of payload
             3 => {
-                compression = Some(CompressionConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
+                let flags = fixed_width_field(entry_type, entry_buffer, 4)?;
+                compression = Some(CompressionConfig::try_from(LittleEndian::read_u32(flags))?);
             }
 
             // MASTERSEED - Master seed for deriving the master key
@@ -97,7 +112,10 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
             5 => transform_seed = Some(entry_buffer.to_vec()),
 
             // TRANSFORMROUNDS - Number of rounds used in derivation of transformed key
-            6 => transform_rounds = Some(LittleEndian::read_u64(entry_buffer)),
+            6 => {
+                let rounds = fixed_width_field(entry_type, entry_buffer, 8)?;
+                transform_rounds = Some(LittleEndian::read_u64(rounds));
+            }
 
             // ENCRYPTIONIV - Initialization Vector for decrypting the payload
             7 => outer_iv = Some(entry_buffer.to_vec()),
@@ -122,7 +140,8 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
             // INNERRANDOMSTREAMID - specifies which cipher suite
             //                       to use for decrypting the inner protected values
             10 => {
-                inner_cipher = Some(InnerCipherConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
+                let id = fixed_width_field(entry_type, entry_buffer, 4)?;
+                inner_cipher = Some(InnerCipherConfig::try_from(LittleEndian::read_u32(id))?);
             }
 
             _ => {
@@ -339,13 +358,9 @@ pub(crate) fn decrypt_kdbx3(
         // )
 
         // let block_id = LittleEndian::read_u32(&payload[pos..(pos + 4)]);
-        let block_hash = payload
-            .get((pos + 4)..(pos + 36))
-            .ok_or(DatabaseOpenError::UnexpectedEof)?;
+        let block_hash = get_range(&payload, pos + 4, 32).ok_or(DatabaseOpenError::UnexpectedEof)?;
 
-        let block_size = payload
-            .get((pos + 36)..(pos + 40))
-            .ok_or(DatabaseOpenError::UnexpectedEof)?;
+        let block_size = get_range(&payload, pos + 36, 4).ok_or(DatabaseOpenError::UnexpectedEof)?;
         let block_size = LittleEndian::read_u32(block_size) as usize;
 
         // A block with size 0 means we have hit EOF
@@ -353,9 +368,8 @@ pub(crate) fn decrypt_kdbx3(
             break;
         }
 
-        let block_buffer_compressed = payload
-            .get((pos + 40)..(pos + 40 + block_size))
-            .ok_or(DatabaseOpenError::UnexpectedEof)?;
+        let block_buffer_compressed =
+            get_range(&payload, pos + 40, block_size).ok_or(DatabaseOpenError::UnexpectedEof)?;
 
         // Test block hash
         let block_hash_check = calculate_sha256(&[block_buffer_compressed]);
@@ -638,6 +652,143 @@ mod tests {
                     bad.len()
                 );
             }
+        }
+    }
+
+    /// The version header and outer header of a KDBX 3.1 file. Every field is valid, except those
+    /// whose type is in `overrides`, which hold the given bytes instead.
+    fn header_with(overrides: &[(u8, &[u8])]) -> Vec<u8> {
+        let cipher_id = hex!("31c1f2e6bf714350be5805216afc5aff");
+        let defaults: [(u8, Vec<u8>); 9] = [
+            (2, cipher_id.to_vec()),
+            (3, 1u32.to_le_bytes().to_vec()),
+            (4, MASTER_SEED.to_vec()),
+            (5, TRANSFORM_SEED.to_vec()),
+            (6, ROUNDS.to_le_bytes().to_vec()),
+            (7, OUTER_IV.to_vec()),
+            (8, vec![4; 32]),
+            (9, STREAM_START.to_vec()),
+            (10, 2u32.to_le_bytes().to_vec()),
+        ];
+
+        let mut file = vec![
+            0x03, 0xd9, 0xa2, 0x9a, 0x67, 0xfb, 0x4b, 0xb5, 0x01, 0x00, 0x03, 0x00,
+        ];
+        for (id, data) in &defaults {
+            let data = overrides
+                .iter()
+                .find(|(o, _)| o == id)
+                .map_or(&data[..], |(_, d)| d);
+            file.push(*id);
+            file.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            file.extend_from_slice(data);
+        }
+        file.extend_from_slice(&[0, 4, 0, 0x0d, 0x0a, 0x0d, 0x0a]);
+        file
+    }
+
+    #[test]
+    fn header_with_valid_fields_parses() {
+        let header = parse_outer_header(&header_with(&[])).unwrap();
+        assert_eq!(header.outer_cipher, OuterCipherConfig::AES256);
+        assert_eq!(header.compression, CompressionConfig::GZip);
+        assert_eq!(header.kdf_config, KdfConfig::Aes { rounds: ROUNDS });
+        assert_eq!(header.inner_cipher, InnerCipherConfig::Salsa20);
+        assert_eq!(header.body_start, header_with(&[]).len());
+    }
+
+    /// `byteorder` panics when it reads a number from a slice that is too short
+    #[test]
+    fn fixed_width_fields_must_have_their_width() {
+        // (field type, width): compression flags, transform rounds, inner random stream id
+        for (field_type, width) in [(3u8, 4usize), (6, 8), (10, 4)] {
+            for len in [0, 1, width - 1, width + 1, 2 * width] {
+                let value = vec![0u8; len];
+                let res = parse_outer_header(&header_with(&[(field_type, &value)]));
+                match res {
+                    Err(Kdbx3OuterHeaderError::InvalidFieldLength {
+                        field_type: t,
+                        field_size,
+                        expected_field_size,
+                    }) => {
+                        assert_eq!((t, field_size, expected_field_size), (field_type, len, width));
+                    }
+                    other => panic!(
+                        "field {} with {} bytes: unexpected result {:?}",
+                        field_type, len, other
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_outer_headers_are_errors() {
+        let header = header_with(&[]);
+        // every prefix that lacks the end of the header
+        for len in 0..header.len() {
+            let res = parse_outer_header(&header[..len]);
+            assert!(
+                matches!(res, Err(Kdbx3OuterHeaderError::UnexpectedEof)),
+                "prefix of {} bytes: unexpected result {:?}",
+                len,
+                res
+            );
+        }
+    }
+
+    #[test]
+    fn field_longer_than_the_file_is_an_error() {
+        let mut header = header_with(&[]);
+        // the length of the first field (the cipher id) set to the largest value
+        header[13..15].copy_from_slice(&0xffffu16.to_le_bytes());
+        assert!(matches!(
+            parse_outer_header(&header),
+            Err(Kdbx3OuterHeaderError::UnexpectedEof)
+        ));
+    }
+
+    /// A block that claims to be 4 GiB long in a payload of a few bytes
+    #[test]
+    fn huge_block_size_is_an_error_without_allocation() {
+        for outer in outer_ciphers() {
+            // The payload is encrypted, so keep only the header of a built file and encrypt a
+            // payload whose first block has the largest possible size by hand.
+            let mut file = build(&outer, b"content");
+            let header_len = parse_outer_header(&file).unwrap().body_start;
+            let mut plain = STREAM_START.to_vec();
+            plain.extend_from_slice(&0u32.to_le_bytes());
+            plain.extend_from_slice(&[0; 32]);
+            plain.extend_from_slice(&u32::MAX.to_le_bytes());
+            plain.extend_from_slice(b"short");
+
+            let master = master_key(&key());
+            let iv: &[u8] = match outer {
+                OuterCipherConfig::ChaCha20 => &OUTER_IV[..12],
+                _ => &OUTER_IV,
+            };
+            let encrypted = match outer {
+                OuterCipherConfig::AES256 => cbc::Encryptor::<aes::Aes256>::new_from_slices(&master, iv)
+                    .unwrap()
+                    .encrypt_padded_vec::<Pkcs7>(&plain),
+                OuterCipherConfig::Twofish => cbc::Encryptor::<twofish::Twofish>::new_from_slices(&master, iv)
+                    .unwrap()
+                    .encrypt_padded_vec::<Pkcs7>(&plain),
+                OuterCipherConfig::ChaCha20 => {
+                    let mut c = crate::crypt::ciphers::ChaCha20Cipher::new_key_iv(&master, iv).unwrap();
+                    c.decrypt(&plain).unwrap()
+                }
+            };
+            file.truncate(header_len);
+            file.extend_from_slice(&encrypted);
+
+            let res = decrypt_kdbx3(&file, &key()).map(|_| ());
+            assert!(
+                matches!(res, Err(DatabaseOpenError::UnexpectedEof)),
+                "{:?}: unexpected result {:?}",
+                outer,
+                res
+            );
         }
     }
 }

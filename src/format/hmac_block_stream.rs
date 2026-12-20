@@ -1,3 +1,4 @@
+use crate::format::get_range;
 use byteorder::{ByteOrder, LittleEndian};
 use hex_literal::hex;
 use hybrid_array::{typenum::U64, Array as GenericArray};
@@ -18,12 +19,10 @@ pub(crate) fn read_hmac_block_stream(
     let mut block_index: u64 = 0;
 
     while pos < data.len() {
-        let hmac = data.get(pos..(pos + 32)).ok_or(BlockStreamError::Eof)?;
-        let size_bytes = data.get((pos + 32)..(pos + 36)).ok_or(BlockStreamError::Eof)?;
+        let hmac = get_range(data, pos, 32).ok_or(BlockStreamError::Eof)?;
+        let size_bytes = get_range(data, pos + 32, 4).ok_or(BlockStreamError::Eof)?;
         let size = LittleEndian::read_u32(size_bytes) as usize;
-        let block = data
-            .get((pos + 36)..(pos + 36 + size))
-            .ok_or(BlockStreamError::Eof)?;
+        let block = get_range(data, pos + 36, size).ok_or(BlockStreamError::Eof)?;
 
         // verify block hmac
         let hmac_block_key = get_hmac_block_key(block_index, key);
@@ -125,4 +124,94 @@ pub enum BlockStreamError {
     /// data may be incomplete or corrupted.
     #[error("unexpected end of file")]
     Eof,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn key() -> GenericArray<u8, U64> {
+        GenericArray::from([7u8; 64])
+    }
+
+    /// One block of an HMAC block stream, with a size field that need not match the data
+    fn block(index: u64, size_field: u32, data: &[u8]) -> Vec<u8> {
+        let size_bytes = size_field.to_le_bytes();
+        let mut index_bytes = [0u8; 8];
+        LittleEndian::write_u64(&mut index_bytes, index);
+        let hmac = crate::crypt::calculate_hmac(
+            &[&index_bytes, &size_bytes, data],
+            &get_hmac_block_key(index, &key()),
+        )
+        .unwrap();
+
+        let mut out = hmac.to_vec();
+        out.extend_from_slice(&size_bytes);
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn stream() -> Vec<u8> {
+        let mut out = block(0, 5, b"hello");
+        out.extend(block(1, 3, b"abc"));
+        out.extend(block(2, 0, b""));
+        out
+    }
+
+    #[test]
+    fn valid_stream_is_read() {
+        assert_eq!(read_hmac_block_stream(&stream(), &key()).unwrap(), b"helloabc");
+        assert_eq!(read_hmac_block_stream(&[], &key()).unwrap(), b"");
+    }
+
+    #[test]
+    fn truncated_streams_are_errors() {
+        let stream = stream();
+        // a stream cut inside a block is an error; one cut between blocks is read as far as it goes
+        for len in 0..stream.len() {
+            let res = read_hmac_block_stream(&stream[..len], &key());
+            let between_blocks = len == 0 || len == 36 + 5 || len == 36 + 5 + 36 + 3;
+            assert_eq!(res.is_ok(), between_blocks, "prefix of {} bytes: {:?}", len, res);
+        }
+    }
+
+    /// A block that claims to be up to 4 GiB long, in a stream of a few bytes
+    #[test]
+    fn huge_block_sizes_are_errors() {
+        for size in [u32::MAX, u32::MAX - 1, 0x8000_0000, 1 << 24, 6] {
+            let mut stream = block(0, size, b"short");
+            let res = read_hmac_block_stream(&stream, &key());
+            assert!(
+                matches!(res, Err(BlockStreamError::Eof)),
+                "size {}: {:?}",
+                size,
+                res
+            );
+
+            // also behind a valid block
+            stream.splice(0..0, block(0, 3, b"abc"));
+            let res = read_hmac_block_stream(&stream, &key());
+            assert!(
+                matches!(
+                    res,
+                    Err(BlockStreamError::Eof) | Err(BlockStreamError::BlockHashMismatch { .. })
+                ),
+                "size {} behind a block: {:?}",
+                size,
+                res
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_blocks_are_errors() {
+        let stream = stream();
+        for i in 0..stream.len() {
+            let mut damaged = stream.clone();
+            damaged[i] ^= 0x01;
+            let res = read_hmac_block_stream(&damaged, &key());
+            assert!(res.is_err(), "flipped byte {}: {:?}", i, res);
+        }
+    }
 }

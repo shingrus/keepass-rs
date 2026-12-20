@@ -26,6 +26,14 @@ pub const KEEPASS_2_ID: u32 = 0xb54bfb66;
 /// Identifier for the latest KeePass formats.
 pub const KEEPASS_LATEST_ID: u32 = 0xb54bfb67;
 
+/// The `len` bytes of `data` that start at `start`, or `None` if the data ends before that.
+///
+/// Lengths in a file are numbers chosen by whoever made the file: on a 32-bit target `start + len`
+/// can overflow, which panics in a debug build and wraps around in a release build. This never does.
+pub(crate) fn get_range(data: &[u8], start: usize, len: usize) -> Option<&[u8]> {
+    data.get(start..start.checked_add(len)?)
+}
+
 pub const KDBX3_MAJOR_VERSION: u16 = 3;
 pub const KDBX4_MAJOR_VERSION: u16 = 4;
 
@@ -148,4 +156,23 @@ pub enum DatabaseVersionParseError {
         /// The minor version field from the KDBX header
         file_minor_version: u32,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_range;
+
+    #[test]
+    fn get_range_never_overflows() {
+        let data = [1u8, 2, 3, 4, 5];
+        assert_eq!(get_range(&data, 0, 5), Some(&data[..]));
+        assert_eq!(get_range(&data, 2, 2), Some(&data[2..4]));
+        assert_eq!(get_range(&data, 5, 0), Some(&data[5..]));
+        assert_eq!(get_range(&data, 0, 6), None);
+        assert_eq!(get_range(&data, 6, 0), None);
+        // sizes that overflow when added to the start, as a 32-bit number does on a 32-bit target
+        assert_eq!(get_range(&data, 3, usize::MAX), None);
+        assert_eq!(get_range(&data, usize::MAX, 1), None);
+        assert_eq!(get_range(&data, usize::MAX, usize::MAX), None);
+    }
 }

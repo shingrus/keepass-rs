@@ -9,6 +9,7 @@ use std::{
 };
 use thiserror::Error;
 
+use crate::format::get_range;
 #[cfg(feature = "save_kdbx4")]
 use crate::format::io::WriteLengthTaggedExt;
 
@@ -67,35 +68,41 @@ impl VariantDictionary {
             let value_type = *buffer.get(pos).ok_or(VariantDictionaryError::UnexpectedEof)?;
             pos += 1;
 
-            let key_length = buffer
-                .get(pos..(pos + 4))
-                .ok_or(VariantDictionaryError::UnexpectedEof)?;
+            let key_length = get_range(buffer, pos, 4).ok_or(VariantDictionaryError::UnexpectedEof)?;
             let key_length = LittleEndian::read_u32(key_length) as usize;
             pos += 4;
 
-            let key = buffer
-                .get(pos..(pos + key_length))
-                .ok_or(VariantDictionaryError::UnexpectedEof)?;
+            let key = get_range(buffer, pos, key_length).ok_or(VariantDictionaryError::UnexpectedEof)?;
             let key = String::from_utf8_lossy(key).to_string();
             pos += key_length;
 
-            let value_length = buffer
-                .get(pos..(pos + 4))
-                .ok_or(VariantDictionaryError::UnexpectedEof)?;
+            let value_length = get_range(buffer, pos, 4).ok_or(VariantDictionaryError::UnexpectedEof)?;
             let value_length = LittleEndian::read_u32(value_length) as usize;
             pos += 4;
 
-            let value_buffer = buffer
-                .get(pos..(pos + value_length))
-                .ok_or(VariantDictionaryError::UnexpectedEof)?;
+            let value_buffer =
+                get_range(buffer, pos, value_length).ok_or(VariantDictionaryError::UnexpectedEof)?;
             pos += value_length;
 
+            // the width of the fixed-size numbers: `byteorder` panics on a slice that is too short
+            let fixed_width = |expected_value_length: usize| {
+                if value_length == expected_value_length {
+                    Ok(value_buffer)
+                } else {
+                    Err(VariantDictionaryError::InvalidValueLength {
+                        value_type,
+                        value_length,
+                        expected_value_length,
+                    })
+                }
+            };
+
             let value = match value_type {
-                U32_TYPE_ID => VariantDictionaryValue::UInt32(LittleEndian::read_u32(value_buffer)),
-                U64_TYPE_ID => VariantDictionaryValue::UInt64(LittleEndian::read_u64(value_buffer)),
+                U32_TYPE_ID => VariantDictionaryValue::UInt32(LittleEndian::read_u32(fixed_width(4)?)),
+                U64_TYPE_ID => VariantDictionaryValue::UInt64(LittleEndian::read_u64(fixed_width(8)?)),
                 BOOL_TYPE_ID => VariantDictionaryValue::Bool(value_buffer != [0]),
-                I32_TYPE_ID => VariantDictionaryValue::Int32(LittleEndian::read_i32(value_buffer)),
-                I64_TYPE_ID => VariantDictionaryValue::Int64(LittleEndian::read_i64(value_buffer)),
+                I32_TYPE_ID => VariantDictionaryValue::Int32(LittleEndian::read_i32(fixed_width(4)?)),
+                I64_TYPE_ID => VariantDictionaryValue::Int64(LittleEndian::read_i64(fixed_width(8)?)),
                 STR_TYPE_ID => {
                     VariantDictionaryValue::String(String::from_utf8_lossy(value_buffer).to_string())
                 }
@@ -369,6 +376,19 @@ pub enum VariantDictionaryError {
     /// An unexpected end of file was encountered while parsing the VariantDictionary
     #[error("Unexpected end of file while parsing VariantDictionary")]
     UnexpectedEof,
+
+    /// A value has a length that is not valid for its type, e.g. a 32-bit integer of 3 bytes.
+    #[error("Value of type {value_type} has length {value_length}, expected {expected_value_length}")]
+    InvalidValueLength {
+        /// The value type identifier of the value
+        value_type: u8,
+
+        /// The actual length of the value as read from the database
+        value_length: usize,
+
+        /// The length that a value of this type must have
+        expected_value_length: usize,
+    },
 }
 
 #[allow(clippy::unwrap_used)]
@@ -404,6 +424,100 @@ mod variant_dictionary_tests {
         ));
 
         Ok(())
+    }
+
+    /// A one-entry variant dictionary: type, key and value
+    fn single_entry(value_type: u8, key: &str, value: &[u8]) -> Vec<u8> {
+        let mut vd = vec![0x00, 0x01, value_type];
+        vd.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        vd.extend_from_slice(key.as_bytes());
+        vd.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        vd.extend_from_slice(value);
+        vd.push(0);
+        vd
+    }
+
+    /// `byteorder` panics when it reads a number from a slice that is too short
+    #[test]
+    fn fixed_width_values_must_have_their_width() {
+        for (value_type, width) in [
+            (U32_TYPE_ID, 4usize),
+            (U64_TYPE_ID, 8),
+            (I32_TYPE_ID, 4),
+            (I64_TYPE_ID, 8),
+        ] {
+            // the exact width is fine
+            let ok = single_entry(value_type, "K", &vec![1; width]);
+            assert!(VariantDictionary::parse(&ok).is_ok(), "type {:#x}", value_type);
+
+            for len in [0, 1, width - 1, width + 1, 2 * width] {
+                let vd = single_entry(value_type, "K", &vec![1; len]);
+                let res = VariantDictionary::parse(&vd);
+                match res {
+                    Err(VariantDictionaryError::InvalidValueLength {
+                        value_type: t,
+                        value_length,
+                        expected_value_length,
+                        ..
+                    }) => assert_eq!((t, value_length, expected_value_length), (value_type, len, width)),
+                    other => panic!(
+                        "type {:#x} with {} bytes: unexpected result {:?}",
+                        value_type, len, other
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lengths_beyond_the_buffer_are_errors() {
+        // a key length of 4 GiB - 1, then a value length of 4 GiB - 1
+        for (key_len, value_len) in [(u32::MAX, 0u32), (1, u32::MAX), (u32::MAX - 1, u32::MAX)] {
+            let mut vd = vec![0x00, 0x01, U32_TYPE_ID];
+            vd.extend_from_slice(&key_len.to_le_bytes());
+            vd.extend_from_slice(b"K");
+            vd.extend_from_slice(&value_len.to_le_bytes());
+            vd.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+            vd.push(0);
+            assert!(
+                matches!(
+                    VariantDictionary::parse(&vd),
+                    Err(VariantDictionaryError::UnexpectedEof)
+                ),
+                "key length {}, value length {}",
+                key_len,
+                value_len
+            );
+        }
+    }
+
+    #[test]
+    fn every_prefix_of_a_dictionary_is_an_error_or_ok_without_panic() {
+        let mut vd = vec![0x00, 0x01];
+        for (t, k, v) in [
+            (U32_TYPE_ID, "a", vec![1; 4]),
+            (U64_TYPE_ID, "bb", vec![2; 8]),
+            (BOOL_TYPE_ID, "c", vec![1]),
+            (STR_TYPE_ID, "dd", b"text".to_vec()),
+            (BYTES_TYPE_ID, "e", vec![5; 20]),
+        ] {
+            vd.push(t);
+            vd.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            vd.extend_from_slice(k.as_bytes());
+            vd.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            vd.extend_from_slice(&v);
+        }
+        vd.push(0);
+        assert!(VariantDictionary::parse(&vd).is_ok());
+
+        for len in 0..vd.len() {
+            // only the result matters: a short dictionary has no end marker, so it is an error
+            assert!(
+                VariantDictionary::parse(&vd[..len]).is_err(),
+                "prefix of {} bytes",
+                len
+            );
+        }
     }
 
     #[test]

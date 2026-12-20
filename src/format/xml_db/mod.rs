@@ -573,4 +573,197 @@ mod tests {
         assert_eq!(entry.icon(), Some(&crate::db::Icon::BuiltIn(12)));
         assert_eq!(entry.fallback_icon_id, None);
     }
+    /// A history entry with another UUID than its entry, with the UUID of another entry, or with a
+    /// history of its own used to panic ("Entry not found", or an index out of bounds in another
+    /// entry's history)
+    #[test]
+    fn history_entries_with_odd_uuids_are_read() {
+        let entry = |uuid: &str, history: &str| {
+            format!(
+                "<Entry><UUID>{uuid}</UUID><String><Key>Title</Key><Value>t</Value></String>\
+                 <History>{history}</History></Entry>"
+            )
+        };
+        let a = "AAECAwQFBgcICQoLDA0ODw==";
+        let b = "AAAAAAAAAAAAAAAAAAAAAQ==";
+        let c = "AAAAAAAAAAAAAAAAAAAAAg==";
+        let nested = entry(c, &entry(b, ""));
+
+        for (what, entries) in [
+            ("same uuid", entry(a, &entry(a, ""))),
+            ("other uuid", entry(a, &entry(b, ""))),
+            (
+                "two with other uuids",
+                entry(a, &format!("{}{}", entry(b, ""), entry(c, ""))),
+            ),
+            (
+                "the uuid of another entry",
+                format!("{}{}", entry(a, &entry(b, "")), entry(b, "")),
+            ),
+            (
+                "the uuid of the next entry",
+                format!("{}{}", entry(a, &entry(b, "")), entry(b, &entry(c, ""))),
+            ),
+            ("history of a history entry", entry(a, &nested)),
+        ] {
+            let xml = format!(
+                "<KeePassFile><Meta></Meta><Root><Group><UUID>tP/vJ/3uSHyomfPZ4dXVlg==</UUID>\
+                 <Name></Name>{entries}</Group></Root></KeePassFile>"
+            );
+            let mut cipher = crate::config::InnerCipherConfig::Plain.get_cipher(&[]).unwrap();
+            let db =
+                parse_xml(xml.as_bytes(), &[], &mut *cipher).unwrap_or_else(|e| panic!("{}: {:?}", what, e));
+
+            // every history entry ended up in the history of its own entry
+            let first = db
+                .entries
+                .get(&crate::db::EntryId::from_uuid(Uuid::from_bytes([
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                ])))
+                .unwrap();
+            let expected = if what == "two with other uuids" { 2 } else { 1 };
+            assert_eq!(
+                first.history.as_ref().unwrap().entries.len(),
+                expected,
+                "{}",
+                what
+            );
+            assert_eq!(
+                first.history.as_ref().unwrap().entries[0].get("Title"),
+                Some("t"),
+                "{}",
+                what
+            );
+            assert!(
+                first.history.as_ref().unwrap().entries[0]
+                    .history
+                    .as_ref()
+                    .is_none_or(|h| h.entries.is_empty()),
+                "{}",
+                what
+            );
+        }
+    }
+
+    /// Damage a real inner XML document in thousands of ways, including replacing the text of an
+    /// element with extreme values (timestamps, numbers, UUIDs, base64): opening it may fail, but
+    /// must not panic. This is the decrypted side of a file, which a damaged file never reaches
+    /// (it fails the integrity check first), but a file made by someone who has the key does.
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn damaged_inner_xml_does_not_panic() {
+        let resources = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/");
+
+        // the inner XML of a real KDBX 4.1 file, and a document with unknown fields (which is not
+        // understood, but is a good start for damage as well)
+        let mut file =
+            std::fs::File::open(format!("{}test_db_kdbx41_with_password_aes.kdbx", resources)).unwrap();
+        let real = crate::db::Database::get_xml(&mut file, crate::DatabaseKey::new().with_password("demopass"))
+            .unwrap();
+        let custom = std::fs::read(format!("{}inner_xml_with_custom_fields.xml", resources)).unwrap();
+
+        let parse = |xml: &[u8]| {
+            let mut cipher = crate::config::InnerCipherConfig::Plain.get_cipher(&[]).unwrap();
+            parse_xml(xml, &[], &mut *cipher).map(|_| ())
+        };
+        // the baseline: the real document must be understood, or the test tests nothing
+        parse(&real).unwrap();
+
+        for original in [real, custom] {
+            // xorshift64*, fixed seed
+            let mut state = 0x584d_4c5f_u64;
+            let mut next = move |n: usize| -> usize {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16) as usize % n
+            };
+
+            // the spans of text between a `>` and a `<`
+            let spans: Vec<(usize, usize)> = {
+                let mut spans = Vec::new();
+                let mut start = None;
+                for (i, b) in original.iter().enumerate() {
+                    match (*b, start) {
+                        (b'>', _) => start = Some(i + 1),
+                        (b'<', Some(s)) if i > s => {
+                            spans.push((s, i));
+                            start = None;
+                        }
+                        _ => {}
+                    }
+                }
+                spans
+            };
+            assert!(spans.len() > 50, "{}", spans.len());
+
+            let texts: [&[u8]; 22] = [
+                b"",
+                b"0",
+                b"-1",
+                b"9223372036854775807",
+                b"-9223372036854775808",
+                b"4294967295",
+                b"99999999999999999999999999",
+                b"AAAAAAAAAAA=",
+                b"/////////38=",
+                b"////////f38=",
+                b"AAAAAAAAAIA=",
+                b"AAAAAAAAAAAAAAAAAAAAAA==",
+                b"!!not base64!!",
+                b"AA==",
+                b"True",
+                b"False",
+                b"2000-13-45T99:99:99Z",
+                b"9999-12-31T23:59:59Z",
+                b"0000-01-01T00:00:00Z",
+                b"\xff\xfe\xfd",
+                b"<![CDATA[x]]>",
+                b"&#x0;&bogus;",
+            ];
+
+            for i in 0..1500 {
+                let mut data = original.clone();
+                let what = match next(6) {
+                    0 => {
+                        let off = next(data.len());
+                        data[off] ^= 1 << next(8);
+                        format!("flip bit at {}", off)
+                    }
+                    1 => {
+                        let len = next(data.len() + 1);
+                        data.truncate(len);
+                        format!("truncate to {}", len)
+                    }
+                    2 => {
+                        let off = next(data.len() + 1);
+                        let bytes: Vec<u8> = (0..1 + next(6)).map(|_| next(256) as u8).collect();
+                        data.splice(off..off, bytes.iter().copied());
+                        format!("insert {:?} at {}", bytes, off)
+                    }
+                    _ => {
+                        // replace the text of an element
+                        let (start, end) = spans[next(spans.len())];
+                        let text = texts[next(texts.len())];
+                        data.splice(start..end, text.iter().copied());
+                        format!(
+                            "text {}..{} replaced by {:?}",
+                            start,
+                            end,
+                            String::from_utf8_lossy(text)
+                        )
+                    }
+                };
+
+                if std::panic::catch_unwind(|| parse(&data)).is_err() {
+                    panic!(
+                        "mutation {} ({}) panicked:\n{}",
+                        i,
+                        what,
+                        String::from_utf8_lossy(&data)
+                    );
+                }
+            }
+        }
+    }
 }

@@ -2,7 +2,7 @@ use crate::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
     crypt::calculate_sha256,
     db::{fields, Database, DatabaseFormatError, DatabaseOpenError, GroupId, Value},
-    format::DatabaseVersion,
+    format::{get_range, DatabaseVersion},
     key::{DatabaseKey, DatabaseKeyError},
 };
 
@@ -105,9 +105,7 @@ fn parse_groups(
             .map(LittleEndian::read_u32)
             .ok_or(DatabaseOpenError::UnexpectedEof)?;
 
-        let field_value = data
-            .get(6..6 + field_size as usize)
-            .ok_or(DatabaseOpenError::UnexpectedEof)?;
+        let field_value = get_range(data, 6, field_size as usize).ok_or(DatabaseOpenError::UnexpectedEof)?;
 
         if let Some(expected_field_size) = expected_group_field_size(field_type) {
             if expected_field_size != field_size {
@@ -251,9 +249,7 @@ fn parse_entries(
         let field_size = data.get(2..6).ok_or(DatabaseOpenError::UnexpectedEof)?;
         let field_size = LittleEndian::read_u32(field_size);
 
-        let field_value = data
-            .get(6..6 + field_size as usize)
-            .ok_or(DatabaseOpenError::UnexpectedEof)?;
+        let field_value = get_range(data, 6, field_size as usize).ok_or(DatabaseOpenError::UnexpectedEof)?;
 
         if let Some(expected_field_size) = expected_entry_field_size(field_type) {
             if expected_field_size != field_size {
@@ -398,14 +394,16 @@ fn derive_master_key(
 ) -> Result<(Vec<u8>, KdfConfig), DatabaseOpenError> {
     let key_elements = db_key.get_key_elements()?;
     let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
-    let composite_key = if key_elements.len() == 1 {
-        #[allow(clippy::indexing_slicing, clippy::expect_used)] // key_elements is guaranteed to be 1 byte
-        let key_element: [u8; 32] = key_elements[0]
-            .try_into()
-            .expect("initializing from single element should always succeed");
-        GenericArray::from(key_element) // single pass of SHA256, already done before the call to parse()
-    } else {
-        calculate_sha256(&key_elements) // second pass of SHA256
+    // A single key element that is 32 bytes long is used as it is (a single pass of SHA256, already
+    // done for a password). Anything else, such as a key file that is an XML file holding a key of
+    // another length, goes through the second pass of SHA256 like several key elements do.
+    let single_key: Option<[u8; 32]> = match key_elements.as_slice() {
+        [key_element] => (*key_element).try_into().ok(),
+        _ => None,
+    };
+    let composite_key = match single_key {
+        Some(key_element) => GenericArray::from(key_element),
+        None => calculate_sha256(&key_elements),
     };
 
     // KDF is always AES
@@ -805,5 +803,141 @@ mod tests {
         let (header, payload) = decrypted_fixture();
         let file = build(&header, &OuterCipherConfig::AES256, &payload, &[0u8; 32], true);
         assert!(is_incorrect_key(&parse_kdb(&file, &key())));
+    }
+
+    /// Parse a plaintext payload the way `parse_kdb` does once the payload is decrypted
+    fn parse_payload(num_groups: u32, num_entries: u32, payload: &[u8]) -> Result<Database, DatabaseOpenError> {
+        let config = DatabaseConfig {
+            version: DatabaseVersion::KDB(2),
+            outer_cipher_config: OuterCipherConfig::AES256,
+            compression_config: CompressionConfig::None,
+            inner_cipher_config: InnerCipherConfig::Plain,
+            kdf_config: KdfConfig::Aes { rounds: 1 },
+            public_custom_data: Default::default(),
+        };
+        let mut db = Database::with_data(config, GroupId::new());
+        let mut pos = payload;
+        let gid_map = parse_groups(&mut db, num_groups, &mut pos)?;
+        parse_entries(&mut db, gid_map, num_entries, &mut pos)?;
+        Ok(db)
+    }
+
+    /// The offsets of the 32-bit size of every field of a payload
+    fn size_offsets(payload: &[u8]) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos + 6 <= payload.len() {
+            out.push(pos + 2);
+            pos += 6 + LittleEndian::read_u32(&payload[pos + 2..]) as usize;
+        }
+        out
+    }
+
+    /// The groups and entries of the fixture, damaged in thousands of ways after decryption: a
+    /// damaged file never gets here (its hash would not match), but a damaged file whose hash was
+    /// recomputed does. Nothing may panic.
+    #[test]
+    fn damaged_decrypted_payloads_do_not_panic() {
+        let (header, payload) = decrypted_fixture();
+        let header = KDBHeader::try_from(&header[..]).unwrap();
+        let (groups, entries) = (header.num_groups, header.num_entries);
+        assert!(parse_payload(groups, entries, &payload).is_ok());
+
+        let sizes = size_offsets(&payload);
+        assert!(sizes.len() > 50, "{}", sizes.len());
+
+        // xorshift64*, fixed seed
+        let mut state = 0x4b44_4250_u64;
+        let mut next = move |n: usize| -> usize {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16) as usize % n
+        };
+
+        let mut errors = 0;
+        for i in 0..20_000 {
+            let mut data = payload.clone();
+            let (mut num_groups, mut num_entries) = (groups, entries);
+            let what = match next(8) {
+                0 | 1 => {
+                    let off = next(data.len());
+                    data[off] ^= 1 << next(8);
+                    format!("flip bit at {}", off)
+                }
+                2 => {
+                    let off = next(data.len());
+                    data[off] = next(256) as u8;
+                    format!("byte {} replaced", off)
+                }
+                3 => {
+                    let len = next(data.len() + 1);
+                    data.truncate(len);
+                    format!("truncate to {}", len)
+                }
+                4 => {
+                    let off = next(data.len() + 1);
+                    let bytes: Vec<u8> = (0..1 + next(6)).map(|_| next(256) as u8).collect();
+                    data.splice(off..off, bytes.iter().copied());
+                    format!("insert {:?} at {}", bytes, off)
+                }
+                5 | 6 => {
+                    let off = sizes[next(sizes.len())];
+                    let value = [
+                        0u32,
+                        1,
+                        2,
+                        4,
+                        5,
+                        u32::MAX,
+                        u32::MAX - 1,
+                        u32::MAX - 5,
+                        0x8000_0000,
+                    ][next(9)];
+                    data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+                    format!("size at {} = {}", off, value)
+                }
+                _ => {
+                    // the counts in the header
+                    let values = [
+                        0u32,
+                        1,
+                        u32::MAX,
+                        groups + 1,
+                        entries + 1,
+                        groups.saturating_sub(1),
+                    ];
+                    if next(2) == 0 {
+                        num_groups = values[next(values.len())];
+                    } else {
+                        num_entries = values[next(values.len())];
+                    }
+                    format!("counts {} groups, {} entries", num_groups, num_entries)
+                }
+            };
+
+            let res = std::panic::catch_unwind(|| parse_payload(num_groups, num_entries, &data).map(|_| ()));
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => errors += 1,
+                Err(_) => panic!("mutation {} ({}) panicked", i, what),
+            }
+        }
+        // most damage is detected, or the test would not test much
+        assert!(errors > 5_000, "{}", errors);
+    }
+
+    /// A key file that is an XML file with a key that is not 32 bytes long is not a panic
+    #[test]
+    fn single_key_element_that_is_not_32_bytes_is_a_key() {
+        for xml in [
+            "<KeyFile><Key><Data>AAAA</Data></Key></KeyFile>",
+            "<KeyFile><Meta><Version>2.0</Version></Meta><Key><Data>00112233445566778899AABBCCDDEEFF</Data></Key></KeyFile>",
+        ] {
+            let key = DatabaseKey::new().with_keyfile(&mut xml.as_bytes()).unwrap();
+            // a wrong key, but a key
+            let res = parse_kdb(&fixture(), &key);
+            assert!(is_incorrect_key(&res), "{:?}", res);
+        }
     }
 }

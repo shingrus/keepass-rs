@@ -97,7 +97,7 @@ mod tests {
     use argon2::{hash_raw, Config, ThreadMode, Variant, Version};
     use hybrid_array::{typenum::U32, Array as GenericArray};
 
-    use super::{Argon2Kdf, Kdf};
+    use super::{AesKdf, Argon2Kdf, Kdf};
 
     #[test]
     fn argon2_memory_is_interpreted_as_bytes() {
@@ -134,5 +134,48 @@ mod tests {
             .expect("argon2 kdf should derive successfully");
 
         assert_eq!(actual.as_slice(), expected.as_slice());
+    }
+
+    /// Parameters that the Argon2 implementation refuses must be errors (they come from the file),
+    /// and so must a key derivation with a seed of the wrong size. Only parameters that fail
+    /// before any memory is allocated are tried here.
+    #[test]
+    fn invalid_kdf_parameters_are_errors() {
+        let composite_key = GenericArray::<u8, U32>::from([7_u8; 32]);
+        let kdf = |memory: u64, iterations: u64, parallelism: u32, salt: usize| Argon2Kdf {
+            memory,
+            salt: vec![9_u8; salt],
+            iterations,
+            parallelism,
+            version: Version::Version13,
+            variant: Variant::Argon2id,
+        };
+
+        assert!(kdf(64 * 1024, 1, 1, 32).transform_key(&composite_key).is_ok());
+
+        for (what, k) in [
+            ("no lanes", kdf(64 * 1024, 1, 0, 32)),
+            ("too many lanes", kdf(64 * 1024, 1, u32::MAX, 32)),
+            ("no iterations", kdf(64 * 1024, 0, 1, 32)),
+            ("no memory", kdf(0, 1, 1, 32)),
+            ("too little memory", kdf(7 * 1024, 1, 1, 32)),
+            ("too little memory for the lanes", kdf(64 * 1024, 1, 100, 32)),
+            ("a salt of 0 bytes", kdf(64 * 1024, 1, 1, 0)),
+            ("a salt of 7 bytes", kdf(64 * 1024, 1, 1, 7)),
+        ] {
+            assert!(k.transform_key(&composite_key).is_err(), "{}", what);
+        }
+
+        for seed in [0usize, 1, 31, 33, 64] {
+            let aes = AesKdf {
+                seed: vec![1; seed],
+                rounds: 1,
+            };
+            assert!(
+                aes.transform_key(&composite_key).is_err(),
+                "AES seed of {} bytes",
+                seed
+            );
+        }
     }
 }

@@ -89,7 +89,11 @@ impl<'de> Deserialize<'de> for Timestamp {
                 }
                 #[allow(clippy::indexing_slicing)] // checked above: at least 8 bytes
                 a.copy_from_slice(&v[0..8]);
-                let ndt = get_epoch_baseline() + chrono::Duration::seconds(i64::from_le_bytes(a));
+
+                // A date holds a limited range of seconds: more is an error, not a panic.
+                let ndt = chrono::Duration::try_seconds(i64::from_le_bytes(a))
+                    .and_then(|d| get_epoch_baseline().checked_add_signed(d))
+                    .ok_or_else(|| serde::de::Error::custom("timestamp: the value is out of range"))?;
 
                 Ok(Timestamp::new_base64(ndt))
             }
@@ -173,6 +177,26 @@ mod tests {
         // Four bytes, not the eight an i64 needs: an error, never a panic.
         let de: StrDeserializer<'_, Error> = "AQAAAA==".into_deserializer();
         assert!(Timestamp::deserialize(de).is_err());
+    }
+
+    /// 8 bytes that are an i64 beyond what a date can hold (chrono panics on such an addition)
+    #[test]
+    fn test_deserialize_out_of_range_base64_timestamp_is_an_error() {
+        use serde::de::value::{Error, StrDeserializer};
+        use serde::de::IntoDeserializer;
+
+        for seconds in [i64::MAX, i64::MIN, i64::MAX / 1000 + 1, 1 << 50, -(1 << 50)] {
+            let encoded = base64_engine::STANDARD.encode(seconds.to_le_bytes());
+            let de: StrDeserializer<'_, Error> = encoded.as_str().into_deserializer();
+            assert!(Timestamp::deserialize(de).is_err(), "{} seconds", seconds);
+        }
+
+        // the extremes of what a date can hold still work
+        for seconds in [0i64, 1, 63_000_000_000, 8_000_000_000_000] {
+            let encoded = base64_engine::STANDARD.encode(seconds.to_le_bytes());
+            let de: StrDeserializer<'_, Error> = encoded.as_str().into_deserializer();
+            assert!(Timestamp::deserialize(de).is_ok(), "{} seconds", seconds);
+        }
     }
 
     #[test]
