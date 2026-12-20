@@ -1,0 +1,2212 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+//! Tests of the rules of `Database::merge`, one rule at a time, and a random property test.
+//!
+//! Every time is built explicitly (no sleeping): either with the test clock
+//! (`Times::set_test_clock`) or by setting the fields of the times directly.
+
+use std::collections::{BTreeMap, HashSet};
+
+use chrono::NaiveDateTime;
+use uuid::Uuid;
+
+use super::*;
+use crate::config::{KdfConfig, OuterCipherConfig};
+use crate::db::{fields, CustomDataItem, CustomDataValue, EntryRef, Icon, MemoryProtection, Value};
+
+// ---- helpers -----------------------------------------------------------------------------------
+
+const ROOT: u128 = 1;
+const G1: u128 = 0x10;
+const G11: u128 = 0x11;
+const G2: u128 = 0x20;
+const E1: u128 = 0x100;
+
+/// A fixed point in time, `secs` seconds after the epoch.
+fn at(secs: i64) -> NaiveDateTime {
+    chrono::DateTime::from_timestamp(secs, 0).unwrap().naive_utc()
+}
+
+/// Run `f` with the clock of `Times::now()` fixed at `secs`.
+fn clocked<R>(secs: i64, f: impl FnOnce() -> R) -> R {
+    Times::set_test_clock(Some(at(secs)));
+    let result = f();
+    Times::set_test_clock(None);
+    result
+}
+
+fn gid(n: u128) -> GroupId {
+    GroupId::from_uuid(Uuid::from_u128(n))
+}
+
+fn eid(n: u128) -> EntryId {
+    EntryId::from_uuid(Uuid::from_u128(n))
+}
+
+/// A database with the root group only (everything created at second 10).
+fn new_db() -> Database {
+    clocked(10, || Database::new_with_root_id(gid(ROOT)))
+}
+
+fn add_group(db: &mut Database, parent: u128, n: u128, secs: i64) {
+    clocked(secs, || {
+        db.group_mut(gid(parent))
+            .unwrap()
+            .add_group_with_id(gid(n))
+            .unwrap()
+            .edit(|g| g.name = format!("g{:x}", n));
+    });
+}
+
+fn add_entry(db: &mut Database, parent: u128, n: u128, title: &str, secs: i64) {
+    clocked(secs, || {
+        db.group_mut(gid(parent))
+            .unwrap()
+            .add_entry_with_id(eid(n))
+            .unwrap()
+            .edit(|e| e.set_unprotected(fields::TITLE, title));
+    });
+}
+
+/// root, with g1 (holding g11 and the entry E1 "base") and g2. All created at second 10.
+fn standard() -> Database {
+    let mut db = new_db();
+    add_group(&mut db, ROOT, G1, 10);
+    add_group(&mut db, G1, G11, 10);
+    add_group(&mut db, ROOT, G2, 10);
+    add_entry(&mut db, G1, E1, "base", 10);
+    db
+}
+
+/// Edit the title of an entry with edit tracking, at `secs`.
+fn edit(db: &mut Database, n: u128, title: &str, secs: i64) {
+    clocked(secs, || {
+        db.entry_mut(eid(n))
+            .unwrap()
+            .edit_tracking(|e| e.set_unprotected(fields::TITLE, title));
+    });
+}
+
+fn move_entry(db: &mut Database, n: u128, to: u128, secs: i64) {
+    clocked(secs, || {
+        db.entry_mut(eid(n))
+            .unwrap()
+            .track_changes()
+            .move_to(gid(to))
+            .unwrap();
+    });
+}
+
+fn move_group(db: &mut Database, n: u128, to: u128, secs: i64) {
+    clocked(secs, || {
+        db.group_mut(gid(n))
+            .unwrap()
+            .track_changes()
+            .move_to(gid(to))
+            .unwrap();
+    });
+}
+
+fn entry(db: &Database, n: u128) -> &Entry {
+    db.entries.get(&eid(n)).unwrap()
+}
+
+fn group(db: &Database, n: u128) -> &Group {
+    db.groups.get(&gid(n)).unwrap()
+}
+
+fn title_of(entry: &Entry) -> String {
+    entry.get(fields::TITLE).unwrap_or("").to_string()
+}
+
+fn title(db: &Database, n: u128) -> String {
+    title_of(entry(db, n))
+}
+
+fn history_titles(db: &Database, n: u128) -> Vec<String> {
+    entry(db, n)
+        .history
+        .as_ref()
+        .map(|h| h.entries.iter().map(title_of).collect())
+        .unwrap_or_default()
+}
+
+fn history_times(db: &Database, n: u128) -> Vec<Option<NaiveDateTime>> {
+    entry(db, n)
+        .history
+        .as_ref()
+        .map(|h| h.entries.iter().map(|v| v.times.last_modification).collect())
+        .unwrap_or_default()
+}
+
+fn entry_events(log: &MergeLog, n: u128) -> Vec<MergeEventType> {
+    let id = eid(n);
+    log.events
+        .iter()
+        .filter(|e| matches!(&e.target, MergeEventTarget::Entry(x) if *x == id))
+        .map(|e| e.event_type.clone())
+        .collect()
+}
+
+fn group_events(log: &MergeLog, n: u128) -> Vec<MergeEventType> {
+    let id = gid(n);
+    log.events
+        .iter()
+        .filter(|e| matches!(&e.target, MergeEventTarget::Group(x) if *x == id))
+        .map(|e| e.event_type.clone())
+        .collect()
+}
+
+fn meta_events(log: &MergeLog) -> Vec<MetaField> {
+    log.events
+        .iter()
+        .filter_map(|e| match &e.target {
+            MergeEventTarget::Meta(field) => Some(field.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn has_warning(log: &MergeLog, needle: &str) -> bool {
+    log.warnings.iter().any(|w| w.contains(needle))
+}
+
+/// `dest.merge(source)` on a copy, with the references checked.
+fn merged(dest: &Database, source: &Database) -> (Database, MergeLog) {
+    let mut db = dest.clone();
+    let log = db.merge(source).unwrap();
+    db.assert_refs_consistent();
+    (db, log)
+}
+
+/// Merging the same source again changes nothing, and reports nothing.
+fn assert_stable(merged: &Database, source: &Database) {
+    let mut again = merged.clone();
+    let log = again.merge(source).unwrap();
+    assert_eq!(log.events.len(), 0, "a second merge reported {:?}", log.events);
+    assert!(again == *merged, "a second merge changed the database");
+    again.assert_refs_consistent();
+}
+
+type Content = Vec<(String, Vec<u8>, bool)>;
+
+/// The attachments of an entry or of a version of it, as name, bytes and protection, by name.
+fn attachments_of(entry: EntryRef<'_>) -> Content {
+    let mut items: Content = entry
+        .attachments_named()
+        .map(|(name, attachment)| {
+            (
+                name.to_string(),
+                attachment.data.get().clone(),
+                attachment.data.is_protected(),
+            )
+        })
+        .collect();
+    items.sort();
+    items
+}
+
+fn current_attachments(db: &Database, n: u128) -> Content {
+    attachments_of(db.entry(eid(n)).unwrap())
+}
+
+fn version_attachments(db: &Database, n: u128, index: usize) -> Content {
+    attachments_of(db.entry(eid(n)).unwrap().historical(index).unwrap())
+}
+
+fn content(name: &str, data: &[u8], protected: bool) -> (String, Vec<u8>, bool) {
+    (name.to_string(), data.to_vec(), protected)
+}
+
+#[derive(Debug, PartialEq)]
+struct VersionSnap {
+    fields: Vec<(String, String, bool)>,
+    tags: Vec<String>,
+    last_modification: Option<NaiveDateTime>,
+    location_changed: Option<NaiveDateTime>,
+    attachments: Content,
+}
+
+#[derive(Debug, PartialEq)]
+struct EntrySnap {
+    parent: GroupId,
+    current: VersionSnap,
+    history: Vec<VersionSnap>,
+}
+
+fn version_snap(db: &Database, entry: &Entry) -> VersionSnap {
+    let mut attachments: Content = entry
+        .attachments
+        .iter()
+        .map(|(name, id)| match db.attachments.get(id) {
+            Some(a) => (name.clone(), a.data.get().clone(), a.data.is_protected()),
+            None => (name.clone(), b"<missing>".to_vec(), false),
+        })
+        .collect();
+    attachments.sort();
+    VersionSnap {
+        fields: entry
+            .fields
+            .iter()
+            .map(|(k, v)| (k.clone(), v.get().clone(), v.is_protected()))
+            .collect(),
+        tags: entry.tags.clone(),
+        last_modification: entry.times.last_modification,
+        location_changed: entry.times.location_changed,
+        attachments,
+    }
+}
+
+/// Everything about the entries of a database that two merges in opposite directions must agree
+/// on.
+fn snapshot(db: &Database) -> BTreeMap<Uuid, EntrySnap> {
+    db.entries
+        .iter()
+        .map(|(id, entry)| {
+            let history = entry
+                .history
+                .as_ref()
+                .map(|h| h.entries.iter().map(|v| version_snap(db, v)).collect())
+                .unwrap_or_default();
+            (
+                id.uuid(),
+                EntrySnap {
+                    parent: entry.parent,
+                    current: version_snap(db, entry),
+                    history,
+                },
+            )
+        })
+        .collect()
+}
+
+/// The groups of a database: id, parent and name.
+fn group_snapshot(db: &Database) -> BTreeMap<Uuid, (Option<Uuid>, String)> {
+    db.groups
+        .iter()
+        .map(|(id, g)| (id.uuid(), (g.parent.map(|p| p.uuid()), g.name.clone())))
+        .collect()
+}
+
+/// A.merge(B) and B.merge(A) give the same entries (with their histories) and groups. Returns
+/// the first.
+fn assert_converges(a: &Database, b: &Database) -> Database {
+    let (ab, _) = merged(a, b);
+    let (ba, _) = merged(b, a);
+    assert_eq!(snapshot(&ab), snapshot(&ba), "entries differ with the direction");
+    assert_eq!(
+        group_snapshot(&ab),
+        group_snapshot(&ba),
+        "groups differ with the direction"
+    );
+    ab
+}
+
+/// The groups form a tree under the root that holds every group and entry once.
+fn check_tree(db: &Database) -> Result<(), String> {
+    for id in db.groups.keys() {
+        let mut current = *id;
+        let mut steps = 0;
+        while current != db.root {
+            let group = db.groups.get(&current).ok_or("a group is missing")?;
+            let parent_id = group.parent.ok_or_else(|| format!("{} has no parent", current))?;
+            let parent = db
+                .groups
+                .get(&parent_id)
+                .ok_or_else(|| format!("the parent {} of {} does not exist", parent_id, current))?;
+            if !parent.groups.contains(&current) {
+                return Err(format!("{} does not list {} as a child", parent_id, current));
+            }
+            current = parent_id;
+            steps += 1;
+            if steps > db.groups.len() {
+                return Err(format!("{} is in a cycle", id));
+            }
+        }
+    }
+    for (id, entry) in &db.entries {
+        let parent = db
+            .groups
+            .get(&entry.parent)
+            .ok_or_else(|| format!("the parent of entry {} does not exist", id))?;
+        if !parent.entries.contains(id) {
+            return Err(format!("{} does not list entry {}", entry.parent, id));
+        }
+    }
+    let listed_entries: usize = db.groups.values().map(|g| g.entries.len()).sum();
+    let listed_groups: usize = db.groups.values().map(|g| g.groups.len()).sum();
+    if listed_entries != db.entries.len() {
+        return Err("a group lists an entry that does not exist, or twice".to_string());
+    }
+    if listed_groups + 1 != db.groups.len() {
+        return Err("a group lists a group that does not exist, or twice".to_string());
+    }
+    if groups_in_order(db).len() != db.groups.len() {
+        return Err("a group cannot be reached from the root".to_string());
+    }
+    Ok(())
+}
+
+// ---- 1. entries changed on both sides ---------------------------------------------------------
+
+/// Two databases from one base (E1 "base" at 10): the first edited E1 to "A" at `ta`, the second to
+/// "B" at `tb`.
+fn divergent(ta: i64, tb: i64) -> (Database, Database) {
+    let base = standard();
+    let mut a = base.clone();
+    let mut b = base;
+    edit(&mut a, E1, "A", ta);
+    edit(&mut b, E1, "B", tb);
+    (a, b)
+}
+
+/// An entry changed on both sides: the version with the newer modification time is the entry
+/// now, the version it replaced is filed in the history once, and the event is a conflict that
+/// says the destination's version was not kept.
+#[test]
+fn conflict_source_newer_replaces_destination_and_files_it() {
+    let (a, b) = divergent(100, 200);
+    let (m, log) = merged(&a, &b);
+    assert_eq!(title(&m, E1), "B");
+    assert_eq!(entry(&m, E1).times.last_modification, Some(at(200)));
+    assert_eq!(history_titles(&m, E1), ["base", "A"]);
+    assert_eq!(history_times(&m, E1), [Some(at(10)), Some(at(100))]);
+    let events = entry_events(&log, E1);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [MergeEventType::Conflict {
+                kept_destination: false
+            }]
+        ),
+        "{:?}",
+        events
+    );
+    assert_eq!(log.events.len(), 1, "{:?}", log.events);
+    assert_stable(&m, &b);
+}
+
+/// An entry changed on both sides, the destination newer: it stays, the source's version is
+/// filed in the history once, and the event says the destination's version was kept.
+#[test]
+fn conflict_destination_newer_stays_and_files_the_source() {
+    let (a, b) = divergent(100, 200);
+    let (m, log) = merged(&b, &a);
+    assert_eq!(title(&m, E1), "B");
+    assert_eq!(history_titles(&m, E1), ["base", "A"]);
+    let events = entry_events(&log, E1);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [MergeEventType::Conflict {
+                kept_destination: true
+            }]
+        ),
+        "{:?}",
+        events
+    );
+    assert_eq!(log.events.len(), 1, "{:?}", log.events);
+    assert_stable(&m, &a);
+}
+
+/// The same conflict with the times the other way round: the value of `kept_destination` follows
+/// the winner, not the side.
+#[test]
+fn conflict_event_follows_the_winner_in_both_directions() {
+    let (a, b) = divergent(300, 200);
+    let (m, log) = merged(&a, &b);
+    assert_eq!(title(&m, E1), "A");
+    assert_eq!(history_titles(&m, E1), ["base", "B"]);
+    assert!(matches!(
+        entry_events(&log, E1).as_slice(),
+        [MergeEventType::Conflict {
+            kept_destination: true
+        }]
+    ));
+    let (m, log) = merged(&b, &a);
+    assert_eq!(title(&m, E1), "A");
+    assert_eq!(history_titles(&m, E1), ["base", "B"]);
+    assert!(matches!(
+        entry_events(&log, E1).as_slice(),
+        [MergeEventType::Conflict {
+            kept_destination: false
+        }]
+    ));
+}
+
+/// The destination just lacks later edits (the source's history already holds the destination's
+/// current version): that is no conflict. The source's version replaces ours as an update, and
+/// the histories are united without the shared version twice.
+#[test]
+fn fast_forward_is_an_update_not_a_conflict() {
+    let base = standard();
+    let a = base.clone();
+    let mut b = base;
+    edit(&mut b, E1, "B1", 100);
+    edit(&mut b, E1, "B2", 200);
+
+    let (m, log) = merged(&a, &b);
+    assert_eq!(title(&m, E1), "B2");
+    assert_eq!(history_titles(&m, E1), ["base", "B1"]);
+    let events = entry_events(&log, E1);
+    assert!(
+        matches!(events.as_slice(), [MergeEventType::Updated]),
+        "{:?}",
+        events
+    );
+    assert_eq!(log.events.len(), 1, "{:?}", log.events);
+    assert_stable(&m, &b);
+}
+
+/// A destination that is newer than an older version of the source (which its history holds)
+/// gets no event, and nothing changes.
+#[test]
+fn destination_newer_than_an_older_source_version_has_no_event() {
+    let base = standard();
+    let a = base.clone();
+    let mut b = base;
+    edit(&mut b, E1, "B1", 100);
+    edit(&mut b, E1, "B2", 200);
+
+    let (m, log) = merged(&b, &a);
+    assert_eq!(log.events.len(), 0, "{:?}", log.events);
+    assert!(m == b, "the database changed");
+    assert_stable(&m, &a);
+}
+
+// ---- 2. equal times ---------------------------------------------------------------------------
+
+/// Different content with the same modification time: the destination's version stays current,
+/// the source's is filed in the history, a warning is logged, and the event is a conflict that
+/// kept the destination's version.
+#[test]
+fn equal_times_keep_the_destination_and_file_the_source() {
+    let (a, b) = divergent(100, 100);
+    let (m, log) = merged(&a, &b);
+    assert_eq!(title(&m, E1), "A");
+    assert_eq!(history_titles(&m, E1), ["base", "B"]);
+    assert!(has_warning(&log, "same time"), "{:?}", log.warnings);
+    let events = entry_events(&log, E1);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [MergeEventType::Conflict {
+                kept_destination: true
+            }]
+        ),
+        "{:?}",
+        events
+    );
+    assert_eq!(log.events.len(), 1, "{:?}", log.events);
+    assert_stable(&m, &b);
+
+    // and the other way round: that side's version is the one that stays
+    let (m, log) = merged(&b, &a);
+    assert_eq!(title(&m, E1), "B");
+    assert_eq!(history_titles(&m, E1), ["base", "A"]);
+    assert!(has_warning(&log, "same time"));
+    assert!(matches!(
+        entry_events(&log, E1).as_slice(),
+        [MergeEventType::Conflict {
+            kept_destination: true
+        }]
+    ));
+    assert_stable(&m, &a);
+}
+
+/// The same version on both sides is no conflict and raises no warning.
+#[test]
+fn equal_times_and_equal_content_is_nothing() {
+    let (a, _) = divergent(100, 100);
+    let b = a.clone();
+    let (m, log) = merged(&a, &b);
+    assert_eq!(log.events.len(), 0);
+    assert_eq!(log.warnings.len(), 0, "{:?}", log.warnings);
+    assert!(m == a);
+}
+
+// ---- 3. convergence ---------------------------------------------------------------------------
+
+/// Merging in either direction gives the same current entries and the same histories, whichever
+/// side is newer and however long the histories are.
+#[test]
+fn merging_in_either_direction_converges() {
+    // a conflict, either side newer
+    for (ta, tb) in [(100, 200), (200, 100)] {
+        let (a, b) = divergent(ta, tb);
+        let m = assert_converges(&a, &b);
+        assert_eq!(title(&m, E1), if tb > ta { "B" } else { "A" });
+        assert_eq!(history_titles(&m, E1).len(), 2);
+    }
+
+    // a fast forward
+    let base = standard();
+    let a = base.clone();
+    let mut b = base;
+    edit(&mut b, E1, "B1", 100);
+    edit(&mut b, E1, "B2", 200);
+    let m = assert_converges(&a, &b);
+    assert_eq!(title(&m, E1), "B2");
+    assert_eq!(history_titles(&m, E1), ["base", "B1"]);
+
+    // both sides edited several times, interleaved
+    let base = standard();
+    let mut a = base.clone();
+    let mut b = base;
+    for (secs, title) in [(100, "A100"), (120, "A120"), (140, "A140")] {
+        edit(&mut a, E1, title, secs);
+    }
+    for (secs, title) in [(110, "B110"), (130, "B130")] {
+        edit(&mut b, E1, title, secs);
+    }
+    let m = assert_converges(&a, &b);
+    assert_eq!(title(&m, E1), "A140");
+    assert_eq!(history_titles(&m, E1), ["base", "A100", "B110", "A120", "B130"]);
+    assert_eq!(
+        history_times(&m, E1),
+        [10, 100, 110, 120, 130].map(|s| Some(at(s)))
+    );
+}
+
+/// The destination just lacks later edits, and the source also moved the entry since: still no
+/// conflict, the destination's old version is in the source's history (its location change time
+/// does not make it another version), so it is an update and nothing is filed twice. Both
+/// directions give the same result.
+///
+/// (This fails: the location change time of the destination's entry is brought up to the
+/// source's before its version is compared with the source's history, which holds that version
+/// with the older location change time.)
+#[test]
+fn fast_forward_over_a_later_move_is_still_an_update() {
+    let base = standard();
+    let a = base.clone();
+    let mut b = base;
+    edit(&mut b, E1, "B1", 100);
+    clocked(150, || {
+        let mut entry = b.entry_mut(eid(E1)).unwrap();
+        entry.move_to(gid(G2)).unwrap();
+        entry.times.location_changed = Some(Times::now());
+    });
+
+    let (m, log) = merged(&a, &b);
+    assert_eq!(title(&m, E1), "B1");
+    assert_eq!(entry(&m, E1).parent, gid(G2));
+    assert_eq!(history_titles(&m, E1), ["base"], "the old version is filed twice");
+    assert!(
+        !entry_events(&log, E1)
+            .iter()
+            .any(|e| matches!(e, MergeEventType::Conflict { .. })),
+        "{:?}",
+        log.events
+    );
+    assert_converges(&a, &b);
+}
+
+/// A move made with `track_changes` files a version of the entry in its history on one side. The
+/// entry itself is the same on both sides (the modification time is the same and so is the
+/// content), but the histories are not: merging in either direction must give the same
+/// history, as `Database::merge` promises.
+///
+/// (This fails: when the two current versions are the same, the destination's history is left
+/// as it is and the source's is not brought over, so the result depends on the direction.)
+#[test]
+fn a_version_filed_by_a_move_is_united_when_the_entry_is_the_same() {
+    let base = standard();
+    let mut a = base.clone();
+    let b = base;
+    move_entry(&mut a, E1, G2, 100);
+    assert_eq!(history_titles(&a, E1), ["base"]);
+    assert_converges(&a, &b);
+}
+
+// ---- 4. deletion of entries -------------------------------------------------------------------
+
+fn set_times(db: &mut Database, n: u128, last_modification: Option<i64>, location_changed: Option<i64>) {
+    let entry = db.entries.get_mut(&eid(n)).unwrap();
+    entry.times.last_modification = last_modification.map(at);
+    entry.times.location_changed = location_changed.map(at);
+}
+
+const LONE: u128 = 0x200;
+
+/// The destination has the entry and the source's records say it was deleted at `deleted`.
+/// Returns whether the merge deleted it.
+fn deleted_when_only_in_destination(
+    last_modification: Option<i64>,
+    location_changed: Option<i64>,
+    deleted: Option<i64>,
+) -> bool {
+    let mut dest = standard();
+    add_entry(&mut dest, G2, LONE, "lone", 10);
+    set_times(&mut dest, LONE, last_modification, location_changed);
+    let mut source = standard();
+    source.deleted_objects.insert(eid(LONE).uuid(), deleted.map(at));
+
+    let (m, log) = merged(&dest, &source);
+    let events = entry_events(&log, LONE);
+    let gone = !m.entries.contains_key(&eid(LONE));
+    if gone {
+        assert!(
+            matches!(events.as_slice(), [MergeEventType::Deleted]),
+            "{:?}",
+            events
+        );
+        assert_eq!(m.deleted_objects.get(&eid(LONE).uuid()), Some(&deleted.map(at)));
+        assert!(!m.group(gid(G2)).unwrap().entries().any(|e| e.id() == eid(LONE)));
+    } else {
+        assert!(events.is_empty(), "{:?}", events);
+        assert!(!m.deleted_objects.contains_key(&eid(LONE).uuid()));
+    }
+    assert_stable(&m, &source);
+    gone
+}
+
+/// The destination's record says the entry the source has was deleted at `deleted`. Returns
+/// whether the merge brought the entry over.
+fn added_when_only_in_source(
+    last_modification: Option<i64>,
+    location_changed: Option<i64>,
+    deleted: Option<i64>,
+) -> bool {
+    let dest_base = standard();
+    let mut dest = dest_base.clone();
+    dest.deleted_objects.insert(eid(LONE).uuid(), deleted.map(at));
+    let mut source = dest_base;
+    add_entry(&mut source, G2, LONE, "lone", 10);
+    set_times(&mut source, LONE, last_modification, location_changed);
+
+    let (m, log) = merged(&dest, &source);
+    let events = entry_events(&log, LONE);
+    let added = m.entries.contains_key(&eid(LONE));
+    if added {
+        assert!(
+            matches!(events.as_slice(), [MergeEventType::Created]),
+            "{:?}",
+            events
+        );
+        // the record is obsolete now
+        assert!(!m.deleted_objects.contains_key(&eid(LONE).uuid()));
+        assert_eq!(m.entry(eid(LONE)).unwrap().parent().id(), gid(G2));
+    } else {
+        assert!(events.is_empty(), "{:?}", events);
+        assert_eq!(m.deleted_objects.get(&eid(LONE).uuid()), Some(&deleted.map(at)));
+    }
+    assert_stable(&m, &source);
+    added
+}
+
+/// The rules of deletion, as a table of (modification, location change, time of the record, and
+/// whether the record wins): an entry that only one side has is deleted when the other side's
+/// record has a time not earlier than the last modification and the last location change.
+const DELETION_TABLE: [(Option<i64>, Option<i64>, Option<i64>, bool); 10] = [
+    // the record is exactly as late as the entry
+    (Some(10), Some(10), Some(10), true),
+    (Some(50), Some(10), Some(50), true),
+    (Some(10), Some(50), Some(50), true),
+    // the record is later
+    (Some(10), Some(10), Some(50), true),
+    // modified after the deletion: it survives
+    (Some(60), Some(10), Some(50), false),
+    // moved after the deletion (and modified before it): it survives
+    (Some(10), Some(60), Some(50), false),
+    // a record without a time loses to an entry with a known time
+    (Some(10), Some(10), None, false),
+    // an entry without times loses to a record with a time; when neither has one the entry goes
+    (None, None, Some(50), true),
+    (None, None, None, true),
+    (Some(10), None, Some(50), true),
+];
+
+/// An entry only the destination has is deleted when the source's records hold it with a time
+/// not earlier than its last modification and its last location change; an entry changed or
+/// moved later stays.
+#[test]
+fn deletion_of_entries_only_the_destination_has() {
+    for (lm, loc, deleted, wins) in DELETION_TABLE {
+        assert_eq!(
+            deleted_when_only_in_destination(lm, loc, deleted),
+            wins,
+            "modification {:?}, location {:?}, record {:?}",
+            lm,
+            loc,
+            deleted
+        );
+    }
+}
+
+/// An entry only the source has is not brought over when the destination's records hold it with
+/// a time not earlier than its last modification and its last location change; an entry changed
+/// or moved later is added (and the obsolete record goes).
+#[test]
+fn deletion_of_entries_only_the_source_has() {
+    for (lm, loc, deleted, wins) in DELETION_TABLE {
+        assert_eq!(
+            added_when_only_in_source(lm, loc, deleted),
+            !wins,
+            "modification {:?}, location {:?}, record {:?}",
+            lm,
+            loc,
+            deleted
+        );
+    }
+}
+
+/// The moved-after-deletion case spelled out: the entry was last modified (10) before the
+/// deletion (50) but moved (60) after it, so it stays; moved before it, it goes.
+#[test]
+fn an_entry_moved_after_its_deletion_stays() {
+    assert!(!deleted_when_only_in_destination(Some(10), Some(60), Some(50)));
+    assert!(deleted_when_only_in_destination(Some(10), Some(40), Some(50)));
+    assert!(added_when_only_in_source(Some(10), Some(60), Some(50)));
+    assert!(!added_when_only_in_source(Some(10), Some(40), Some(50)));
+}
+
+// ---- 5. deletion of groups --------------------------------------------------------------------
+
+const GA: u128 = 0x30;
+const GB: u128 = 0x31;
+const GC: u128 = 0x32;
+const GD: u128 = 0x33;
+
+/// A group whose subgroup holds an entry that was modified after the deletion record is not
+/// deleted, and neither is its parent chain; an empty sibling that was deleted is.
+#[test]
+fn a_group_with_a_surviving_entry_is_not_deleted_with_its_parents() {
+    let mut dest = new_db();
+    add_group(&mut dest, ROOT, GA, 10);
+    add_group(&mut dest, GA, GB, 10);
+    add_group(&mut dest, GB, GC, 10);
+    add_group(&mut dest, GA, GD, 10);
+    add_entry(&mut dest, GC, 0x300, "survivor", 50);
+    let mut source = new_db();
+    for n in [GA, GB, GC, GD, 0x300] {
+        source.deleted_objects.insert(Uuid::from_u128(n), Some(at(30)));
+    }
+
+    let (m, log) = merged(&dest, &source);
+    for n in [GA, GB, GC] {
+        assert!(m.groups.contains_key(&gid(n)), "group {:x} was deleted", n);
+        assert!(group_events(&log, n).is_empty());
+    }
+    assert!(m.entries.contains_key(&eid(0x300)));
+    assert!(!m.groups.contains_key(&gid(GD)));
+    assert!(matches!(
+        group_events(&log, GD).as_slice(),
+        [MergeEventType::Deleted]
+    ));
+    assert_eq!(log.events.len(), 1, "{:?}", log.events);
+    // only what was deleted has a record now
+    assert_eq!(m.deleted_objects.len(), 1);
+    assert_eq!(m.deleted_objects.get(&gid(GD).uuid()), Some(&Some(at(30))));
+    check_tree(&m).unwrap();
+    assert_stable(&m, &source);
+}
+
+/// A group the source deleted, empty after its entry was deleted too, is deleted, the deepest
+/// first; the recycle bin pointer to it is cleared.
+#[test]
+fn deleted_empty_groups_go_deepest_first_and_clear_the_recycle_bin() {
+    let mut dest = new_db();
+    add_group(&mut dest, ROOT, GA, 10);
+    add_group(&mut dest, GA, GB, 10);
+    add_entry(&mut dest, GB, 0x300, "doomed", 10);
+    dest.meta.recyclebin_uuid = Some(gid(GB).uuid());
+    let mut source = new_db();
+    for n in [GA, GB, 0x300] {
+        source.deleted_objects.insert(Uuid::from_u128(n), Some(at(30)));
+    }
+
+    let (m, log) = merged(&dest, &source);
+    assert!(!m.groups.contains_key(&gid(GA)));
+    assert!(!m.groups.contains_key(&gid(GB)));
+    assert!(!m.entries.contains_key(&eid(0x300)));
+    assert_eq!(m.meta.recyclebin_uuid, None);
+    let position = |target: MergeEventTarget| {
+        log.events
+            .iter()
+            .position(|e| {
+                matches!(e.event_type, MergeEventType::Deleted)
+                    && format!("{:?}", e.target) == format!("{:?}", target)
+            })
+            .unwrap()
+    };
+    assert!(position(MergeEventTarget::Entry(eid(0x300))) < position(MergeEventTarget::Group(gid(GB))));
+    assert!(position(MergeEventTarget::Group(gid(GB))) < position(MergeEventTarget::Group(gid(GA))));
+    for n in [GA, GB, 0x300] {
+        assert_eq!(m.deleted_objects.get(&Uuid::from_u128(n)), Some(&Some(at(30))));
+    }
+    check_tree(&m).unwrap();
+    assert_stable(&m, &source);
+}
+
+/// A group the source deleted is not deleted while something is left in it: here an entry the
+/// source never had.
+#[test]
+fn a_deleted_group_that_is_not_empty_stays() {
+    let mut dest = new_db();
+    add_group(&mut dest, ROOT, GA, 10);
+    add_group(&mut dest, GA, GB, 10);
+    add_entry(&mut dest, GA, 0x301, "kept", 10);
+    let mut source = new_db();
+    for n in [GA, GB] {
+        source.deleted_objects.insert(Uuid::from_u128(n), Some(at(30)));
+    }
+
+    let (m, log) = merged(&dest, &source);
+    assert!(m.groups.contains_key(&gid(GA)));
+    assert!(!m.groups.contains_key(&gid(GB)));
+    assert!(m.entries.contains_key(&eid(0x301)));
+    assert_eq!(log.events.len(), 1, "{:?}", log.events);
+    assert_stable(&m, &source);
+}
+
+/// A group of the source that the destination deleted is brought back when an entry that
+/// survives (modified after the deletion) needs it, with the groups above it; a group whose
+/// entry does not survive stays deleted.
+#[test]
+fn a_deleted_group_comes_back_for_a_surviving_entry() {
+    let dest = new_db();
+    let mut dest = dest;
+    let mut source = new_db();
+    add_group(&mut source, ROOT, GA, 10);
+    add_group(&mut source, GA, GB, 10);
+    add_entry(&mut source, GB, 0x300, "survivor", 50);
+    add_group(&mut source, ROOT, GC, 10);
+    add_entry(&mut source, GC, 0x301, "gone", 10);
+    for n in [GA, GB, 0x300, GC, 0x301] {
+        dest.deleted_objects.insert(Uuid::from_u128(n), Some(at(30)));
+    }
+
+    let (m, log) = merged(&dest, &source);
+    assert!(m.groups.contains_key(&gid(GA)));
+    assert!(m.groups.contains_key(&gid(GB)));
+    assert_eq!(m.groups[&gid(GB)].parent, Some(gid(GA)));
+    assert_eq!(m.groups[&gid(GA)].parent, Some(gid(ROOT)));
+    assert_eq!(m.entries[&eid(0x300)].parent, gid(GB));
+    assert!(!m.groups.contains_key(&gid(GC)));
+    assert!(!m.entries.contains_key(&eid(0x301)));
+    assert!(matches!(
+        group_events(&log, GA).as_slice(),
+        [MergeEventType::Created]
+    ));
+    assert!(matches!(
+        group_events(&log, GB).as_slice(),
+        [MergeEventType::Created]
+    ));
+    assert!(matches!(
+        entry_events(&log, 0x300).as_slice(),
+        [MergeEventType::Created]
+    ));
+    // the records of what is back are obsolete, the others stay
+    for n in [GA, GB, 0x300] {
+        assert!(!m.deleted_objects.contains_key(&Uuid::from_u128(n)));
+    }
+    for n in [GC, 0x301] {
+        assert!(m.deleted_objects.contains_key(&Uuid::from_u128(n)));
+    }
+    check_tree(&m).unwrap();
+    assert_stable(&m, &source);
+}
+
+// ---- 6. location ------------------------------------------------------------------------------
+
+/// The side with the newer location change decides the parent of an entry, whichever side it
+/// is, and the later location change time is kept.
+#[test]
+fn newer_location_change_decides_the_parent_of_an_entry() {
+    for (ta, tb) in [(100, 200), (200, 100)] {
+        let base = standard();
+        let mut a = base.clone();
+        let mut b = base;
+        move_entry(&mut a, E1, G2, ta);
+        move_entry(&mut b, E1, G11, tb);
+        let winner = if tb > ta { G11 } else { G2 };
+        let winning_time = Some(at(ta.max(tb)));
+
+        let (m, log) = merged(&a, &b);
+        assert_eq!(entry(&m, E1).parent, gid(winner), "times {} {}", ta, tb);
+        assert_eq!(entry(&m, E1).times.location_changed, winning_time);
+        let expected = if tb > ta { 1 } else { 0 };
+        assert_eq!(entry_events(&log, E1).len(), expected, "{:?}", log.events);
+        assert_eq!(log.events.len(), expected, "{:?}", log.events);
+        assert!(group_of_entry_lists_it(&m, E1));
+        assert_stable(&m, &b);
+
+        let (m, log) = merged(&b, &a);
+        assert_eq!(entry(&m, E1).parent, gid(winner), "times {} {}", ta, tb);
+        assert_eq!(entry(&m, E1).times.location_changed, winning_time);
+        assert_eq!(log.events.len(), 1 - expected, "{:?}", log.events);
+        assert!(group_of_entry_lists_it(&m, E1));
+        assert_stable(&m, &a);
+    }
+}
+
+fn group_of_entry_lists_it(db: &Database, n: u128) -> bool {
+    let parent = entry(db, n).parent;
+    group_ids_in(db, parent).contains(&eid(n))
+}
+
+fn group_ids_in(db: &Database, parent: GroupId) -> Vec<EntryId> {
+    db.groups[&parent].entries.iter().copied().collect()
+}
+
+/// The side with the newer location change decides the parent of a group, whichever side it is.
+#[test]
+fn newer_location_change_decides_the_parent_of_a_group() {
+    for (ta, tb) in [(100, 200), (200, 100)] {
+        let base = standard();
+        let mut a = base.clone();
+        let mut b = base;
+        move_group(&mut a, G11, G2, ta);
+        move_group(&mut b, G11, ROOT, tb);
+        let winner = if tb > ta { ROOT } else { G2 };
+
+        let (m, log) = merged(&a, &b);
+        assert_eq!(group(&m, G11).parent, Some(gid(winner)), "times {} {}", ta, tb);
+        assert_eq!(group(&m, G11).times.location_changed, Some(at(ta.max(tb))));
+        let expected = if tb > ta { 1 } else { 0 };
+        assert_eq!(group_events(&log, G11).len(), expected, "{:?}", log.events);
+        if tb > ta {
+            assert!(matches!(
+                group_events(&log, G11).as_slice(),
+                [MergeEventType::LocationUpdated]
+            ));
+        }
+        check_tree(&m).unwrap();
+        assert_stable(&m, &b);
+
+        let (m, log) = merged(&b, &a);
+        assert_eq!(group(&m, G11).parent, Some(gid(winner)), "times {} {}", ta, tb);
+        assert_eq!(group_events(&log, G11).len(), 1 - expected, "{:?}", log.events);
+        check_tree(&m).unwrap();
+        assert_stable(&m, &a);
+    }
+}
+
+/// With the same parent on both sides there is no move, but the location change time ends as
+/// the later of the two (on both sides, whichever way the merge goes).
+#[test]
+fn location_changed_ends_as_the_later_without_a_move() {
+    let base = standard();
+    let mut a = base.clone();
+    let mut b = base;
+    for (db, secs) in [(&mut a, 100), (&mut b, 300)] {
+        db.entries.get_mut(&eid(E1)).unwrap().times.location_changed = Some(at(secs));
+        db.groups.get_mut(&gid(G11)).unwrap().times.location_changed = Some(at(secs));
+    }
+    for (dest, source) in [(&a, &b), (&b, &a)] {
+        let (m, log) = merged(dest, source);
+        assert_eq!(entry(&m, E1).times.location_changed, Some(at(300)));
+        assert_eq!(group(&m, G11).times.location_changed, Some(at(300)));
+        assert!(entry_events(&log, E1).is_empty());
+        assert!(group_events(&log, G11).is_empty());
+        assert_stable(&m, source);
+    }
+}
+
+/// A move to a group that does not exist in the destination (the destination deleted it) keeps
+/// the place and logs a warning, for an entry and for a group.
+#[test]
+fn a_move_to_a_missing_group_keeps_the_place_and_warns() {
+    let gn = 0x40;
+    // an entry
+    let base = standard();
+    let mut dest = base.clone();
+    let mut source = base;
+    add_group(&mut source, ROOT, gn, 150);
+    move_entry(&mut source, E1, gn, 200);
+    dest.deleted_objects.insert(gid(gn).uuid(), Some(at(300)));
+    let (m, log) = merged(&dest, &source);
+    assert_eq!(entry(&m, E1).parent, gid(G1));
+    assert!(!m.groups.contains_key(&gid(gn)));
+    assert!(has_warning(&log, "Cannot move entry"), "{:?}", log.warnings);
+    // (the tracked move filed a version in the source's history, which is united)
+    assert!(
+        entry_events(&log, E1)
+            .iter()
+            .all(|e| matches!(e, MergeEventType::Updated)),
+        "{:?}",
+        log.events
+    );
+    assert_stable(&m, &source);
+
+    // a group
+    let base = standard();
+    let mut dest = base.clone();
+    let mut source = base;
+    add_group(&mut source, ROOT, gn, 150);
+    move_group(&mut source, G2, gn, 200);
+    dest.deleted_objects.insert(gid(gn).uuid(), Some(at(300)));
+    let (m, log) = merged(&dest, &source);
+    assert_eq!(group(&m, G2).parent, Some(gid(ROOT)));
+    assert!(!m.groups.contains_key(&gid(gn)));
+    assert!(has_warning(&log, "Cannot move group"), "{:?}", log.warnings);
+    assert!(group_events(&log, G2).is_empty(), "{:?}", log.events);
+    check_tree(&m).unwrap();
+    assert_stable(&m, &source);
+}
+
+/// Entries and groups new from the source are appended after the destination's own, in the
+/// source's order, whatever the order of the hash maps. Checked 20 times with databases built
+/// from scratch (each with its own hasher state).
+#[test]
+fn new_objects_are_appended_in_the_source_order() {
+    let own_entries = [0x101u128, 0x102];
+    let new_entries = [0x1f3u128, 0x1a1, 0x1e2, 0x1b9, 0x1c0];
+    let new_groups = [0x93u128, 0x91, 0x92];
+    for round in 0..20 {
+        let mut dest = new_db();
+        add_group(&mut dest, ROOT, G1, 10);
+        for n in own_entries {
+            add_entry(&mut dest, G1, n, "own", 10);
+        }
+        let mut source = dest.clone();
+        for n in new_entries {
+            add_entry(&mut source, G1, n, "new", 20);
+        }
+        for n in new_groups {
+            add_group(&mut source, ROOT, n, 20);
+        }
+        // the source has its own entries in another order, with the new ones among them
+        let mut source_order = vec![new_entries[0], own_entries[1], new_entries[1], own_entries[0]];
+        source_order.extend(new_entries[2..].iter().copied());
+        source.groups.get_mut(&gid(G1)).unwrap().entries = source_order.into_iter().map(eid).collect();
+
+        let (m, log) = merged(&dest, &source);
+        let order: Vec<EntryId> = m.group(gid(G1)).unwrap().entry_ids().collect();
+        let expected: Vec<EntryId> = own_entries
+            .iter()
+            .chain(new_entries.iter())
+            .map(|&n| eid(n))
+            .collect();
+        assert_eq!(order, expected, "round {}", round);
+        let groups: Vec<GroupId> = m.root().group_ids().collect();
+        let expected: Vec<GroupId> = [G1].iter().chain(new_groups.iter()).map(|&n| gid(n)).collect();
+        assert_eq!(groups, expected, "round {}", round);
+        assert_eq!(log.events.len(), new_entries.len() + new_groups.len());
+    }
+}
+
+// ---- 7. group cycles --------------------------------------------------------------------------
+
+const X: u128 = 0x21;
+const Y: u128 = 0x22;
+const Z: u128 = 0x23;
+
+/// root with the groups X, Y and Z side by side, each with an entry (0x2X1).
+fn siblings() -> Database {
+    let mut db = new_db();
+    for n in [X, Y, Z] {
+        add_group(&mut db, ROOT, n, 10);
+        add_entry(&mut db, n, 0x1000 + n, "in group", 10);
+    }
+    db
+}
+
+fn parent_of(db: &Database, n: u128) -> GroupId {
+    group(db, n).parent.unwrap()
+}
+
+/// No cycle, nobody lost, and the same places whichever side is the destination.
+fn assert_no_cycle_and_same_both_ways(a: &Database, b: &Database) -> Database {
+    let m = assert_converges(a, b);
+    check_tree(&m).unwrap();
+    assert_eq!(m.groups.len(), a.groups.len());
+    assert_eq!(m.entries.len(), a.entries.len());
+    for n in [X, Y, Z] {
+        assert_eq!(entry(&m, 0x1000 + n).parent, gid(n), "an entry left its group");
+    }
+    m
+}
+
+/// One side moves X into Y, the other Y into X: no cycle, the oldest move is undone, and both
+/// merge directions agree.
+#[test]
+fn a_cycle_of_two_moves_undoes_the_oldest() {
+    for (ta, tb) in [(100, 200), (200, 100), (150, 150)] {
+        let base = siblings();
+        let mut a = base.clone();
+        let mut b = base;
+        move_group(&mut a, X, Y, ta);
+        move_group(&mut b, Y, X, tb);
+        let m = assert_no_cycle_and_same_both_ways(&a, &b);
+        match ta.cmp(&tb) {
+            std::cmp::Ordering::Less => {
+                // A's move (X into Y) is the oldest: undone
+                assert_eq!(parent_of(&m, X), gid(ROOT));
+                assert_eq!(parent_of(&m, Y), gid(X));
+            }
+            std::cmp::Ordering::Greater => {
+                assert_eq!(parent_of(&m, Y), gid(ROOT));
+                assert_eq!(parent_of(&m, X), gid(Y));
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+        // exactly one move was undone
+        let at_root = [X, Y].iter().filter(|&&n| parent_of(&m, n) == gid(ROOT)).count();
+        assert_eq!(at_root, 1, "times {} {}", ta, tb);
+        let (m, log) = merged(&a, &b);
+        assert!(has_warning(&log, "inside itself"), "{:?}", log.warnings);
+        assert_stable(&m, &b);
+    }
+}
+
+/// A cycle of three moves (X into Y and Z into X on one side, Y into Z on the other), whatever
+/// the order of their times: the oldest of the three is undone, and nothing else.
+#[test]
+fn a_cycle_of_three_moves_undoes_the_oldest() {
+    let orders = [
+        (100, 110, 120),
+        (100, 120, 110),
+        (110, 100, 120),
+        (110, 120, 100),
+        (120, 100, 110),
+        (120, 110, 100),
+    ];
+    for (t_x, t_z, t_y) in orders {
+        let base = siblings();
+        let mut a = base.clone();
+        let mut b = base;
+        move_group(&mut a, X, Y, t_x);
+        move_group(&mut a, Z, X, t_z);
+        move_group(&mut b, Y, Z, t_y);
+        let m = assert_no_cycle_and_same_both_ways(&a, &b);
+
+        let oldest = t_x.min(t_z).min(t_y);
+        let undone = if oldest == t_x {
+            X
+        } else if oldest == t_z {
+            Z
+        } else {
+            Y
+        };
+        assert_eq!(parent_of(&m, undone), gid(ROOT), "times {:?}", (t_x, t_z, t_y));
+        let expected_parent = |n: u128| match n {
+            X => Y,
+            Z => X,
+            _ => Z,
+        };
+        for n in [X, Y, Z] {
+            if n != undone {
+                assert_eq!(
+                    parent_of(&m, n),
+                    gid(expected_parent(n)),
+                    "times {:?}",
+                    (t_x, t_z, t_y)
+                );
+            }
+        }
+    }
+}
+
+// ---- 8. group settings ------------------------------------------------------------------------
+
+fn make_group_variant(db: &mut Database, n: u128, label: &str, icon: usize, last_modification: i64) {
+    let mut group = db.group_mut(gid(n)).unwrap();
+    group.name = format!("name {}", label);
+    group.notes = Some(format!("notes {}", label));
+    group.tags = vec![format!("tag {}", label)];
+    group.set_icon_builtin(icon);
+    group.times.last_modification = Some(at(last_modification));
+}
+
+/// Name, notes, tags and icon of a group come from the side with the newer modification time.
+#[test]
+fn group_settings_come_from_the_newer_side() {
+    for (here, there) in [(100, 200), (200, 100)] {
+        let base = standard();
+        let mut a = base.clone();
+        let mut b = base;
+        make_group_variant(&mut a, G1, "A", 1, here);
+        make_group_variant(&mut b, G1, "B", 2, there);
+        let (m, log) = merged(&a, &b);
+        let g = group(&m, G1);
+        let (label, icon) = if there > here { ("B", 2) } else { ("A", 1) };
+        assert_eq!(g.name, format!("name {}", label));
+        assert_eq!(g.notes, Some(format!("notes {}", label)));
+        assert_eq!(g.tags, vec![format!("tag {}", label)]);
+        assert_eq!(g.icon(), Some(&Icon::BuiltIn(icon)));
+        assert_eq!(g.times.last_modification, Some(at(here.max(there))));
+        if there > here {
+            assert!(matches!(
+                group_events(&log, G1).as_slice(),
+                [MergeEventType::Updated]
+            ));
+        } else {
+            assert!(log.events.is_empty(), "{:?}", log.events);
+        }
+        assert!(log.warnings.is_empty(), "{:?}", log.warnings);
+        assert_stable(&m, &b);
+        assert_converges(&a, &b);
+    }
+}
+
+/// Equal modification times and different settings: the destination's stay, with a warning and
+/// no event.
+#[test]
+fn group_settings_with_equal_times_keep_the_destination_and_warn() {
+    let base = standard();
+    let mut a = base.clone();
+    let mut b = base;
+    make_group_variant(&mut a, G1, "A", 1, 100);
+    make_group_variant(&mut b, G1, "B", 2, 100);
+    let (m, log) = merged(&a, &b);
+    assert_eq!(group(&m, G1).name, "name A");
+    assert_eq!(group(&m, G1).icon(), Some(&Icon::BuiltIn(1)));
+    assert!(has_warning(&log, "same time"), "{:?}", log.warnings);
+    assert!(log.events.is_empty(), "{:?}", log.events);
+    assert_stable(&m, &b);
+
+    // the same settings: nothing to say
+    let mut c = a.clone();
+    c.groups.get_mut(&gid(G1)).unwrap().times.last_access = Some(at(5));
+    let (_, log) = merged(&a, &c);
+    assert!(log.warnings.is_empty(), "{:?}", log.warnings);
+    assert!(log.events.is_empty());
+}
+
+// ---- 9. metadata ------------------------------------------------------------------------------
+
+fn custom_item(value: &str, secs: Option<i64>) -> CustomDataItem {
+    CustomDataItem {
+        value: Some(CustomDataValue::String(value.to_string())),
+        last_modification_time: secs.map(at),
+    }
+}
+
+fn custom_value(db: &Database, key: &str) -> Option<String> {
+    match db.meta.custom_data.get(key)?.value.as_ref()? {
+        CustomDataValue::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Name, description and default username each follow their own changed timestamp: the newer
+/// side's value is taken, and only then.
+#[test]
+fn meta_values_follow_their_own_timestamps() {
+    let mut a = standard();
+    let mut b = a.clone();
+    a.meta.database_name = Some("name A".into());
+    a.meta.database_name_changed = Some(at(100));
+    a.meta.database_description = Some("description A".into());
+    a.meta.database_description_changed = Some(at(300));
+    a.meta.default_username = Some("user A".into());
+    a.meta.default_username_changed = Some(at(100));
+    b.meta.database_name = Some("name B".into());
+    b.meta.database_name_changed = Some(at(200));
+    b.meta.database_description = Some("description B".into());
+    b.meta.database_description_changed = Some(at(200));
+    b.meta.default_username = Some("user B".into());
+    b.meta.default_username_changed = Some(at(200));
+
+    let (m, log) = merged(&a, &b);
+    assert_eq!(m.meta.database_name.as_deref(), Some("name B"));
+    assert_eq!(m.meta.database_name_changed, Some(at(200)));
+    assert_eq!(m.meta.database_description.as_deref(), Some("description A"));
+    assert_eq!(m.meta.database_description_changed, Some(at(300)));
+    assert_eq!(m.meta.default_username.as_deref(), Some("user B"));
+    assert_eq!(
+        meta_events(&log),
+        vec![MetaField::DatabaseName, MetaField::DefaultUsername]
+    );
+    assert_stable(&m, &b);
+
+    let (m, log) = merged(&b, &a);
+    assert_eq!(m.meta.database_name.as_deref(), Some("name B"));
+    assert_eq!(m.meta.database_description.as_deref(), Some("description A"));
+    assert_eq!(m.meta.default_username.as_deref(), Some("user B"));
+    assert_eq!(meta_events(&log), vec![MetaField::DatabaseDescription]);
+    assert_stable(&m, &a);
+}
+
+/// The recycle bin setting follows its changed timestamp.
+#[test]
+fn the_recycle_bin_setting_follows_its_timestamp() {
+    let mut a = standard();
+    let mut b = a.clone();
+    a.meta.recyclebin_enabled = Some(true);
+    a.meta.recyclebin_uuid = Some(gid(G1).uuid());
+    a.meta.recyclebin_changed = Some(at(100));
+    b.meta.recyclebin_enabled = Some(false);
+    b.meta.recyclebin_uuid = Some(gid(G2).uuid());
+    b.meta.recyclebin_changed = Some(at(200));
+
+    let (m, log) = merged(&a, &b);
+    assert_eq!(m.meta.recyclebin_uuid, Some(gid(G2).uuid()));
+    assert_eq!(m.meta.recyclebin_enabled, Some(false));
+    assert_eq!(meta_events(&log), vec![MetaField::RecycleBin]);
+    assert_stable(&m, &b);
+
+    let (m, log) = merged(&b, &a);
+    assert_eq!(m.meta.recyclebin_uuid, Some(gid(G2).uuid()));
+    assert_eq!(m.meta.recyclebin_enabled, Some(false));
+    assert!(meta_events(&log).is_empty());
+}
+
+/// Custom data is merged by key: items on one side are united, and for a key both have the
+/// newer item (by its own time) wins; without times the settings time decides.
+#[test]
+fn custom_data_is_merged_by_key() {
+    let mut a = standard();
+    let mut b = a.clone();
+    a.meta.settings_changed = Some(at(50));
+    b.meta.settings_changed = Some(at(60));
+    a.meta
+        .custom_data
+        .insert("newer in b".into(), custom_item("a", Some(100)));
+    a.meta
+        .custom_data
+        .insert("newer in a".into(), custom_item("a", Some(300)));
+    a.meta
+        .custom_data
+        .insert("only in a".into(), custom_item("a", Some(1)));
+    a.meta
+        .custom_data
+        .insert("untimed".into(), custom_item("a", None));
+    b.meta
+        .custom_data
+        .insert("newer in b".into(), custom_item("b", Some(200)));
+    b.meta
+        .custom_data
+        .insert("newer in a".into(), custom_item("b", Some(200)));
+    b.meta
+        .custom_data
+        .insert("only in b".into(), custom_item("b", Some(1)));
+    b.meta
+        .custom_data
+        .insert("untimed".into(), custom_item("b", None));
+
+    let (m, log) = merged(&a, &b);
+    assert_eq!(custom_value(&m, "newer in b").as_deref(), Some("b"));
+    assert_eq!(custom_value(&m, "newer in a").as_deref(), Some("a"));
+    assert_eq!(custom_value(&m, "only in a").as_deref(), Some("a"));
+    assert_eq!(custom_value(&m, "only in b").as_deref(), Some("b"));
+    // the settings of b are newer, so its untimed item wins
+    assert_eq!(custom_value(&m, "untimed").as_deref(), Some("b"));
+    let mut updated: Vec<String> = meta_events(&log)
+        .into_iter()
+        .filter_map(|f| match f {
+            MetaField::CustomData(key) => Some(key),
+            _ => None,
+        })
+        .collect();
+    updated.sort();
+    assert_eq!(updated, ["newer in b", "only in b", "untimed"]);
+    assert_stable(&m, &b);
+
+    // and the other way round: the destination's settings are the newer ones
+    let (m, _) = merged(&b, &a);
+    assert_eq!(custom_value(&m, "newer in b").as_deref(), Some("b"));
+    assert_eq!(custom_value(&m, "newer in a").as_deref(), Some("a"));
+    assert_eq!(custom_value(&m, "only in a").as_deref(), Some("a"));
+    assert_eq!(custom_value(&m, "only in b").as_deref(), Some("b"));
+    assert_eq!(custom_value(&m, "untimed").as_deref(), Some("b"));
+}
+
+/// Both sides created a recycle bin (different groups, each with an entry): afterwards the
+/// metadata names exactly one existing group, the newer side's choice, in either direction; the
+/// other bin is an ordinary group that still holds its entry.
+#[test]
+fn two_recycle_bins_leave_one_bin_and_one_ordinary_group() {
+    let bin_a = 0x50;
+    let bin_b = 0x51;
+    for (ta, tb) in [(100, 200), (300, 200)] {
+        let base = standard();
+        let mut a = base.clone();
+        let mut b = base;
+        for (db, bin, entry_n, secs) in [(&mut a, bin_a, 0x500, ta), (&mut b, bin_b, 0x501, tb)] {
+            add_group(db, ROOT, bin, 20);
+            add_entry(db, bin, entry_n, "deleted", 20);
+            db.meta.recyclebin_enabled = Some(true);
+            db.meta.recyclebin_uuid = Some(gid(bin).uuid());
+            db.meta.recyclebin_changed = Some(at(secs));
+        }
+        let (winner, other) = if tb > ta { (bin_b, bin_a) } else { (bin_a, bin_b) };
+        for (dest, source) in [(&a, &b), (&b, &a)] {
+            let (m, _) = merged(dest, source);
+            assert_eq!(m.meta.recyclebin_uuid, Some(gid(winner).uuid()));
+            assert!(m.recycle_bin().is_some());
+            assert_eq!(m.recycle_bin().unwrap().id(), gid(winner));
+            // the other bin is an ordinary group, with its entry
+            assert!(m.groups.contains_key(&gid(other)));
+            assert_eq!(group(&m, other).parent, Some(gid(ROOT)));
+            assert_eq!(group(&m, other).entries.len(), 1);
+            assert_eq!(group(&m, winner).entries.len(), 1);
+            check_tree(&m).unwrap();
+            assert_stable(&m, source);
+        }
+    }
+}
+
+/// A recycle bin or entry templates pointer to a group that does not exist is cleared; when the
+/// newer side's pointer is dangling, the other side's valid one is kept.
+#[test]
+fn pointers_to_missing_groups_are_cleared() {
+    let nowhere = Uuid::from_u128(0xdead);
+    let mut a = standard();
+    a.meta.recyclebin_uuid = Some(nowhere);
+    a.meta.entry_templates_group = Some(nowhere);
+    let b = a.clone();
+    let (m, _) = merged(&a, &b);
+    assert_eq!(m.meta.recyclebin_uuid, None);
+    assert_eq!(m.meta.entry_templates_group, None);
+
+    // the source's newer pointer goes nowhere: the destination's group stays the bin
+    let mut a = standard();
+    a.meta.recyclebin_uuid = Some(gid(G2).uuid());
+    a.meta.recyclebin_changed = Some(at(100));
+    a.meta.entry_templates_group = Some(gid(G2).uuid());
+    a.meta.entry_templates_group_changed = Some(at(100));
+    let mut b = a.clone();
+    b.meta.recyclebin_uuid = Some(nowhere);
+    b.meta.recyclebin_changed = Some(at(200));
+    b.meta.entry_templates_group = Some(nowhere);
+    b.meta.entry_templates_group_changed = Some(at(200));
+    let (m, _) = merged(&a, &b);
+    assert_eq!(m.meta.recyclebin_uuid, Some(gid(G2).uuid()));
+    assert_eq!(m.meta.entry_templates_group, Some(gid(G2).uuid()));
+    assert_stable(&m, &b);
+}
+
+/// The key derivation, the cipher, the time the master key was changed, the history limits and
+/// the memory protection of the destination are never taken from the source, however new its
+/// settings are.
+#[test]
+fn settings_of_the_destination_are_never_taken_from_the_source() {
+    let mut a = standard();
+    a.config.kdf_config = KdfConfig::Aes { rounds: 11 };
+    a.config.outer_cipher_config = OuterCipherConfig::AES256;
+    a.meta.master_key_changed = Some(at(100));
+    a.meta.history_max_items = Some(7);
+    a.meta.history_max_size = Some(70_000);
+    a.meta.memory_protection = Some(MemoryProtection::default());
+    a.meta.settings_changed = Some(at(100));
+    let mut b = a.clone();
+    b.config.kdf_config = KdfConfig::Aes { rounds: 22 };
+    b.config.outer_cipher_config = OuterCipherConfig::ChaCha20;
+    b.meta.master_key_changed = Some(at(900));
+    b.meta.history_max_items = Some(3);
+    b.meta.history_max_size = Some(30);
+    b.meta.memory_protection = Some(MemoryProtection {
+        protect_title: true,
+        protect_username: true,
+        protect_password: false,
+        protect_url: true,
+        protect_notes: true,
+    });
+    b.meta.settings_changed = Some(at(900));
+    b.meta.last_selected_group = Some(gid(G2).uuid());
+
+    let (m, _) = merged(&a, &b);
+    assert_eq!(m.config, a.config);
+    assert_eq!(m.meta.master_key_changed, a.meta.master_key_changed);
+    assert_eq!(m.meta.history_max_items, Some(7));
+    assert_eq!(m.meta.history_max_size, Some(70_000));
+    assert_eq!(m.meta.memory_protection, a.meta.memory_protection);
+    assert_eq!(m.meta.last_selected_group, a.meta.last_selected_group);
+    assert_stable(&m, &b);
+}
+
+// ---- 10. attachments --------------------------------------------------------------------------
+
+/// Put an item in the attachment pool under an ID of our choice.
+fn pool(db: &mut Database, id: usize, data: &[u8], protected: bool) {
+    let id = AttachmentId::new(id);
+    let data = if protected {
+        Value::protected(data.to_vec())
+    } else {
+        Value::unprotected(data.to_vec())
+    };
+    db.attachments.insert(
+        id,
+        Attachment {
+            id,
+            entries: HashSet::new(),
+            data,
+        },
+    );
+}
+
+/// Make an entry (`version` is `None`) or a version of its history refer to the pool item.
+fn attach(db: &mut Database, n: u128, version: Option<usize>, name: &str, id: usize) {
+    let entry = db.entries.get_mut(&eid(n)).unwrap();
+    let target = match version {
+        None => entry,
+        Some(i) => &mut entry.history.as_mut().unwrap().entries[i],
+    };
+    target.attachments.insert(name.to_string(), AttachmentId::new(id));
+}
+
+/// File a copy of the entry as the next version of its history, with the given time and
+/// attachments (name, pool ID), and without anything else changed.
+fn file_version(db: &mut Database, n: u128, secs: i64, title: &str, attachments: &[(&str, usize)]) {
+    let entry = db.entries.get_mut(&eid(n)).unwrap();
+    let mut version = entry.clone();
+    version.history = None;
+    version.times.last_modification = Some(at(secs));
+    version
+        .fields
+        .insert(fields::TITLE.to_string(), Value::unprotected(title));
+    version.attachments.clear();
+    for (name, id) in attachments {
+        version
+            .attachments
+            .insert(name.to_string(), AttachmentId::new(*id));
+    }
+    entry
+        .history
+        .get_or_insert_with(History::default)
+        .entries
+        .push(version);
+}
+
+fn set_current(db: &mut Database, n: u128, secs: i64, title: &str) {
+    let entry = db.entries.get_mut(&eid(n)).unwrap();
+    entry.times.last_modification = Some(at(secs));
+    entry
+        .fields
+        .insert(fields::TITLE.to_string(), Value::unprotected(title));
+}
+
+fn settle(db: &mut Database) {
+    db.rebuild_attachment_refs();
+    db.assert_refs_consistent();
+}
+
+/// The pool has no item that nothing refers to and no two items with the same bytes and
+/// protection (given that the databases of the test had none to begin with).
+fn assert_pool_healthy(db: &Database) {
+    db.assert_refs_consistent();
+    let mut copy = db.clone();
+    assert_eq!(
+        copy.remove_unused_attachments(),
+        0,
+        "the pool holds unreferenced items"
+    );
+    let mut seen = HashSet::new();
+    for attachment in db.attachments.values() {
+        assert!(
+            seen.insert((attachment.data.get().clone(), attachment.data.is_protected())),
+            "the pool holds the same data twice"
+        );
+    }
+}
+
+const A_BYTES: &[u8] = b"AAAA";
+const B_BYTES: &[u8] = b"BBBB";
+
+/// The attachment IDs of the two databases mean different things (ID 0 is "A" in the
+/// destination and "B" in the source, "A" is ID 1 in the source): after the merge every current
+/// entry and every history version has exactly the data it had on its side, with its protection;
+/// the pool holds each item once, and a protected and an unprotected item with the same bytes
+/// stay two items.
+#[test]
+fn attachments_with_reused_ids_keep_their_content() {
+    let mut base = standard();
+    add_entry(&mut base, G2, 0x300, "dest only", 10);
+    let mut dest = base.clone();
+    pool(&mut dest, 0, A_BYTES, false);
+    attach(&mut dest, E1, None, "f", 0);
+    attach(&mut dest, 0x300, None, "z", 0);
+    settle(&mut dest);
+
+    let mut source = base;
+    source.entry_mut(eid(0x300)).unwrap().remove();
+    add_entry(&mut source, G2, 0x200, "source only", 10);
+    pool(&mut source, 0, B_BYTES, false);
+    pool(&mut source, 1, A_BYTES, false);
+    pool(&mut source, 2, A_BYTES, true);
+    // E1 in the source: newer, and its old version is what the destination has (f is "A")
+    file_version(&mut source, E1, 10, "base", &[("f", 1)]);
+    set_current(&mut source, E1, 20, "src");
+    attach(&mut source, E1, None, "f", 0);
+    attach(&mut source, E1, None, "g", 1);
+    attach(&mut source, 0x200, None, "x", 0);
+    attach(&mut source, 0x200, None, "y", 1);
+    attach(&mut source, 0x200, None, "p", 2);
+    settle(&mut source);
+
+    let (m, log) = merged(&dest, &source);
+    assert_eq!(title(&m, E1), "src");
+    assert_eq!(
+        current_attachments(&m, E1),
+        [content("f", B_BYTES, false), content("g", A_BYTES, false)]
+    );
+    assert_eq!(history_titles(&m, E1), ["base"]);
+    assert_eq!(version_attachments(&m, E1, 0), [content("f", A_BYTES, false)]);
+    assert_eq!(
+        current_attachments(&m, 0x200),
+        [
+            content("p", A_BYTES, true),
+            content("x", B_BYTES, false),
+            content("y", A_BYTES, false)
+        ]
+    );
+    assert_eq!(current_attachments(&m, 0x300), [content("z", A_BYTES, false)]);
+    assert_eq!(m.num_attachments(), 3);
+    assert_pool_healthy(&m);
+    assert!(matches!(
+        entry_events(&log, E1).as_slice(),
+        [MergeEventType::Updated]
+    ));
+    assert_stable(&m, &source);
+
+    // the other way round: the source's own data does not change, and the destination's entry
+    // is the one that comes over
+    let (m, _) = merged(&source, &dest);
+    assert_eq!(
+        current_attachments(&m, E1),
+        [content("f", B_BYTES, false), content("g", A_BYTES, false)]
+    );
+    assert_eq!(version_attachments(&m, E1, 0), [content("f", A_BYTES, false)]);
+    assert_eq!(current_attachments(&m, 0x300), [content("z", A_BYTES, false)]);
+    assert_eq!(
+        current_attachments(&m, 0x200),
+        [
+            content("p", A_BYTES, true),
+            content("x", B_BYTES, false),
+            content("y", A_BYTES, false)
+        ]
+    );
+    assert_eq!(m.num_attachments(), 3);
+    assert_pool_healthy(&m);
+    assert_stable(&m, &dest);
+}
+
+/// An entry deleted by the merge was the only user of a pool item that an entry added from the
+/// source also uses (with the same bytes): the added entry keeps its data. (Tried with the
+/// source's item under an ID next to the destination's, and far from it.)
+#[test]
+fn an_added_entry_keeps_data_the_deleted_entry_used() {
+    for source_id in [0, 1, 7] {
+        let base = standard();
+        let mut dest = base.clone();
+        add_entry(&mut dest, G2, 0x300, "doomed", 10);
+        pool(&mut dest, 0, A_BYTES, false);
+        attach(&mut dest, 0x300, None, "x", 0);
+        settle(&mut dest);
+
+        let mut source = base;
+        source.deleted_objects.insert(eid(0x300).uuid(), Some(at(50)));
+        add_entry(&mut source, G2, 0x400, "added", 20);
+        pool(&mut source, source_id, A_BYTES, false);
+        attach(&mut source, 0x400, None, "y", source_id);
+        settle(&mut source);
+
+        let (m, log) = merged(&dest, &source);
+        assert!(!m.entries.contains_key(&eid(0x300)));
+        assert!(matches!(
+            entry_events(&log, 0x300).as_slice(),
+            [MergeEventType::Deleted]
+        ));
+        assert_eq!(
+            current_attachments(&m, 0x400),
+            [content("y", A_BYTES, false)],
+            "source ID {}",
+            source_id
+        );
+        assert_eq!(m.num_attachments(), 1);
+        assert_pool_healthy(&m);
+        assert_stable(&m, &source);
+    }
+}
+
+/// An entry only the source has comes over with its history, and every version keeps the data
+/// it used, also where the destination's pool uses the same IDs for other data.
+#[test]
+fn a_new_entry_brings_the_attachments_of_its_history() {
+    let base = standard();
+    let mut dest = base.clone();
+    pool(&mut dest, 0, b"ZZZZ", false);
+    attach(&mut dest, E1, None, "other", 0);
+    settle(&mut dest);
+
+    let mut source = base;
+    add_entry(&mut source, G2, 0x500, "new", 30);
+    pool(&mut source, 0, A_BYTES, false);
+    pool(&mut source, 1, b"CCCC", false);
+    pool(&mut source, 2, B_BYTES, true);
+    file_version(&mut source, 0x500, 10, "v0", &[("a", 0)]);
+    file_version(&mut source, 0x500, 20, "v1", &[("a", 0), ("b", 2)]);
+    attach(&mut source, 0x500, None, "c", 1);
+    settle(&mut source);
+
+    let (m, log) = merged(&dest, &source);
+    assert!(matches!(
+        entry_events(&log, 0x500).as_slice(),
+        [MergeEventType::Created]
+    ));
+    assert_eq!(current_attachments(&m, 0x500), [content("c", b"CCCC", false)]);
+    assert_eq!(history_titles(&m, 0x500), ["v0", "v1"]);
+    assert_eq!(version_attachments(&m, 0x500, 0), [content("a", A_BYTES, false)]);
+    assert_eq!(
+        version_attachments(&m, 0x500, 1),
+        [content("a", A_BYTES, false), content("b", B_BYTES, true)]
+    );
+    assert_eq!(current_attachments(&m, E1), [content("other", b"ZZZZ", false)]);
+    assert_eq!(m.num_attachments(), 4);
+    assert_pool_healthy(&m);
+    assert_stable(&m, &source);
+}
+
+/// With a history limit of 0 versions, the version a merge files is dropped again, and its
+/// attachment leaves the pool with it; the conflict event is all that is left of it.
+#[test]
+fn history_limit_zero_drops_the_filed_version_and_its_attachment() {
+    // the destination's version loses and would be filed
+    let base = standard();
+    let mut dest = base.clone();
+    dest.meta.history_max_items = Some(0);
+    set_current(&mut dest, E1, 100, "dest");
+    pool(&mut dest, 0, b"PPPP", false);
+    attach(&mut dest, E1, None, "f", 0);
+    settle(&mut dest);
+    let mut source = base.clone();
+    set_current(&mut source, E1, 200, "src");
+
+    let (m, log) = merged(&dest, &source);
+    assert_eq!(title(&m, E1), "src");
+    assert!(history_titles(&m, E1).is_empty());
+    assert_eq!(m.num_attachments(), 0);
+    assert!(current_attachments(&m, E1).is_empty());
+    assert!(matches!(
+        entry_events(&log, E1).as_slice(),
+        [MergeEventType::Conflict {
+            kept_destination: false
+        }]
+    ));
+    assert_pool_healthy(&m);
+
+    // the source's version loses and would be filed
+    let mut dest = base.clone();
+    dest.meta.history_max_items = Some(0);
+    set_current(&mut dest, E1, 200, "dest");
+    let mut source = base;
+    set_current(&mut source, E1, 100, "src");
+    pool(&mut source, 0, b"RRRR", false);
+    attach(&mut source, E1, None, "f", 0);
+    settle(&mut source);
+
+    let (m, log) = merged(&dest, &source);
+    assert_eq!(title(&m, E1), "dest");
+    assert!(history_titles(&m, E1).is_empty());
+    assert_eq!(m.num_attachments(), 0);
+    assert!(matches!(
+        entry_events(&log, E1).as_slice(),
+        [MergeEventType::Conflict {
+            kept_destination: true
+        }]
+    ));
+    assert_pool_healthy(&m);
+}
+
+// ---- 11. different roots ----------------------------------------------------------------------
+
+/// Databases with different root groups are not versions of one database: the merge refuses and
+/// changes nothing.
+#[test]
+fn different_roots_are_refused_and_change_nothing() {
+    let mut a = standard();
+    let before = a.clone();
+    let b = clocked(10, || Database::new_with_root_id(gid(0x999)));
+    match a.merge(&b) {
+        Err(MergeError::DifferentRoots(ours, theirs)) => {
+            assert_eq!(ours, gid(ROOT));
+            assert_eq!(theirs, gid(0x999));
+        }
+        other => panic!("expected DifferentRoots, got {:?}", other),
+    }
+    assert!(a == before, "the destination changed");
+
+    // and the other way round
+    let mut b = b;
+    let before = b.clone();
+    assert!(matches!(
+        b.merge(&standard()),
+        Err(MergeError::DifferentRoots(_, _))
+    ));
+    assert!(b == before);
+}
+
+// ---- 12. a random property test ---------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+fn sorted_entries(db: &Database) -> Vec<EntryId> {
+    let mut ids: Vec<EntryId> = db.entries.keys().copied().collect();
+    ids.sort_by_key(|id| id.uuid());
+    ids
+}
+
+fn sorted_groups(db: &Database) -> Vec<GroupId> {
+    let mut ids: Vec<GroupId> = db.groups.keys().copied().collect();
+    ids.sort_by_key(|id| id.uuid());
+    ids
+}
+
+/// A database with groups, entries, some with attachments and history, all older than the
+/// operations of a case.
+fn property_base() -> Database {
+    let mut db = new_db();
+    add_group(&mut db, ROOT, G1, 10);
+    add_group(&mut db, ROOT, G2, 10);
+    add_group(&mut db, G1, G11, 10);
+    add_group(&mut db, G2, 0x21, 10);
+    let places = [ROOT, G1, G11, G2, 0x21, G1];
+    for (i, parent) in places.iter().enumerate() {
+        add_entry(&mut db, *parent, E1 + i as u128, &format!("e{}", i), 10);
+    }
+    clocked(15, || {
+        db.entry_mut(eid(E1))
+            .unwrap()
+            .add_attachment("a.bin", Value::unprotected(vec![1u8]));
+        db.entry_mut(eid(E1 + 1))
+            .unwrap()
+            .add_attachment("b.bin", Value::protected(vec![2u8]));
+        db.entry_mut(eid(E1 + 3))
+            .unwrap()
+            .add_attachment("a.bin", Value::unprotected(vec![1u8]));
+    });
+    edit(&mut db, E1, "e0 edited", 20);
+    edit(&mut db, E1 + 2, "e2 edited", 30);
+    edit(&mut db, E1 + 2, "e2 edited again", 40);
+    edit(&mut db, E1 + 4, "e4 edited", 50);
+    db.assert_refs_consistent();
+    db
+}
+
+/// How the random operations move entries.
+#[derive(Clone, Copy)]
+enum EntryMoves {
+    /// With `track_changes`, which files a version of the entry in its history.
+    Tracked,
+    /// Without filing a version, as KeePassXC moves an entry.
+    Untracked,
+    /// Entries are not moved (they are edited instead).
+    Never,
+}
+
+/// Apply one random operation to a database, at the time `t`; returns what it was.
+fn random_operation(db: &mut Database, rng: &mut Rng, t: i64, moves: EntryMoves) -> String {
+    Times::set_test_clock(Some(at(t)));
+    let entries = sorted_entries(db);
+    let groups = sorted_groups(db);
+    let unique = t as u128;
+    let mut what = String::from("nothing");
+    match rng.below(9) {
+        0 | 1 => {
+            if !entries.is_empty() {
+                let id = entries[rng.below(entries.len())];
+                db.entry_mut(id)
+                    .unwrap()
+                    .edit_tracking(|e| e.set_unprotected(fields::TITLE, format!("t{}", t)));
+                what = format!("edit {}", id);
+            }
+        }
+        2 => {
+            if !entries.is_empty() {
+                let id = entries[rng.below(entries.len())];
+                let to = groups[rng.below(groups.len())];
+                match moves {
+                    EntryMoves::Tracked => {
+                        db.entry_mut(id).unwrap().track_changes().move_to(to).unwrap();
+                    }
+                    EntryMoves::Untracked => {
+                        let mut entry = db.entry_mut(id).unwrap();
+                        entry.move_to(to).unwrap();
+                        entry.times.location_changed = Some(Times::now());
+                    }
+                    EntryMoves::Never => {
+                        db.entry_mut(id)
+                            .unwrap()
+                            .edit_tracking(|e| e.set_unprotected(fields::TITLE, format!("t{}", t)));
+                    }
+                }
+                what = format!("move entry {} to {}", id, to);
+            }
+        }
+        3 => {
+            let id = groups[rng.below(groups.len())];
+            let to = groups[rng.below(groups.len())];
+            if id != db.root {
+                // a move into itself or into a child is refused
+                let moved = db.group_mut(id).unwrap().track_changes().move_to(to).is_ok();
+                what = format!("move group {} to {}: {}", id, to, moved);
+            }
+        }
+        4 => {
+            let to = groups[rng.below(groups.len())];
+            db.group_mut(to)
+                .unwrap()
+                .add_entry_with_id(eid(0x10_0000 + unique))
+                .unwrap()
+                .edit(|e| e.set_unprotected(fields::TITLE, format!("new{}", t)));
+            what = format!("add entry {:x} to {}", 0x10_0000 + unique, to);
+        }
+        5 => {
+            let to = groups[rng.below(groups.len())];
+            db.group_mut(to)
+                .unwrap()
+                .add_group_with_id(gid(0x20_0000 + unique))
+                .unwrap()
+                .edit(|g| g.name = format!("group{}", t));
+            what = format!("add group {:x} to {}", 0x20_0000 + unique, to);
+        }
+        6 => {
+            if !entries.is_empty() {
+                let id = entries[rng.below(entries.len())];
+                db.entry_mut(id).unwrap().track_changes().remove();
+                what = format!("delete {}", id);
+            }
+        }
+        7 => {
+            if !entries.is_empty() {
+                let id = entries[rng.below(entries.len())];
+                let data = vec![(rng.below(3) + 1) as u8];
+                let protected = rng.below(2) == 0;
+                let name = format!("f{}.bin", rng.below(3));
+                what = format!("attach {} {:?} to {}", name, data, id);
+                db.entry_mut(id).unwrap().edit_tracking(|e| {
+                    let value = if protected {
+                        Value::protected(data)
+                    } else {
+                        Value::unprotected(data)
+                    };
+                    e.add_attachment(name, value);
+                });
+            }
+        }
+        _ => {
+            let with_attachments: Vec<EntryId> = entries
+                .iter()
+                .copied()
+                .filter(|id| !db.entries[id].attachments.is_empty())
+                .collect();
+            if !with_attachments.is_empty() {
+                let id = with_attachments[rng.below(with_attachments.len())];
+                let names: Vec<String> = db.entries[&id].attachments.keys().cloned().collect();
+                let name = names[rng.below(names.len())].clone();
+                let mut entry = db.entry_mut(id).unwrap();
+                let mut tracked = entry.track_changes();
+                tracked.as_mut().remove_attachment_by_name(&name);
+                tracked.times.last_modification = Some(Times::now());
+                what = format!("detach {} from {}", name, id);
+            }
+        }
+    }
+    Times::set_test_clock(None);
+    format!("t={} {}", t, what)
+}
+
+/// What two merges in opposite directions must agree on: the entries with their parents, titles,
+/// history titles and attachments, and the groups with their parents.
+fn shape(
+    db: &Database,
+) -> (
+    BTreeMap<Uuid, (Uuid, Vec<String>, Content)>,
+    BTreeMap<Uuid, Option<Uuid>>,
+) {
+    let entries = db
+        .entries
+        .iter()
+        .map(|(id, entry)| {
+            let mut titles = vec![title_of(entry)];
+            titles.extend(entry.history.iter().flat_map(|h| h.entries.iter().map(title_of)));
+            (
+                id.uuid(),
+                (
+                    entry.parent.uuid(),
+                    titles,
+                    attachments_of(db.entry(*id).unwrap()),
+                ),
+            )
+        })
+        .collect();
+    let groups = db
+        .groups
+        .iter()
+        .map(|(id, g)| (id.uuid(), g.parent.map(|p| p.uuid())))
+        .collect();
+    (entries, groups)
+}
+
+/// Run one case of the property test: random operations on two copies of a database, then the
+/// merges. Returns the problems found, each with its kind.
+fn check_random_case(case: u64, moves: EntryMoves) -> Vec<(&'static str, String)> {
+    let mut problems: Vec<(&'static str, String)> = Vec::new();
+    let mut rng = Rng(case.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678);
+    let base = property_base();
+    let mut a = base.clone();
+    let mut b = base;
+
+    // the operations of both sides in a random order; each has its own second, even for A and odd
+    // for B, increasing over the whole case
+    let (count_a, count_b) = (rng.below(7), rng.below(7));
+    let mut sides: Vec<bool> = std::iter::repeat(false)
+        .take(count_a)
+        .chain(std::iter::repeat(true).take(count_b))
+        .collect();
+    for i in (1..sides.len()).rev() {
+        let j = rng.below(i + 1);
+        sides.swap(i, j);
+    }
+    let mut operations = Vec::new();
+    for (k, is_b) in sides.iter().enumerate() {
+        let t = 10_000 + 2 * k as i64 + *is_b as i64;
+        let db = if *is_b { &mut b } else { &mut a };
+        let what = random_operation(db, &mut rng, t, moves);
+        operations.push(format!("{} {}", if *is_b { "B" } else { "A" }, what));
+    }
+    a.assert_refs_consistent();
+    b.assert_refs_consistent();
+
+    let mut ab = a.clone();
+    let log_ab = ab.merge(&b).unwrap();
+    let mut ba = b.clone();
+    let log_ba = ba.merge(&a).unwrap();
+    let mut report = |kind: &'static str, text: String| {
+        problems.push((kind, format!("{}\n    operations: {:#?}", text, operations)));
+    };
+    for (name, db) in [("A.merge(B)", &ab), ("B.merge(A)", &ba)] {
+        if let Err(text) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.assert_refs_consistent()))
+                .map_err(|_| format!("{}: the references are not consistent", name))
+        {
+            report("references", text);
+        }
+        if let Err(text) = check_tree(db) {
+            report("tree", format!("{} is not a tree: {}", name, text));
+        }
+    }
+
+    let (shape_ab, shape_ba) = (shape(&ab), shape(&ba));
+    if shape_ab != shape_ba {
+        let mut differences = Vec::new();
+        for (id, ours) in &shape_ab.0 {
+            if shape_ba.0.get(id) != Some(ours) {
+                differences.push(format!(
+                    "entry {}: {:?} against {:?}",
+                    id,
+                    ours,
+                    shape_ba.0.get(id)
+                ));
+            }
+        }
+        for id in shape_ba.0.keys().filter(|id| !shape_ab.0.contains_key(id)) {
+            differences.push(format!("entry {} only in B.merge(A)", id));
+        }
+        if shape_ab.1 != shape_ba.1 {
+            differences.push(format!("groups: {:?} against {:?}", shape_ab.1, shape_ba.1));
+        }
+        report(
+            "directions",
+            format!("the directions differ: {}", differences.join("; ")),
+        );
+    }
+
+    // nothing that neither side deleted is missing
+    let deleted: HashSet<Uuid> = a
+        .deleted_objects
+        .keys()
+        .chain(b.deleted_objects.keys())
+        .copied()
+        .collect();
+    for id in a.entries.keys().chain(b.entries.keys()) {
+        if !deleted.contains(&id.uuid()) && !ab.entries.contains_key(id) {
+            report("missing", format!("entry {} is missing", id));
+        }
+    }
+    for id in a.groups.keys().chain(b.groups.keys()) {
+        if !deleted.contains(&id.uuid()) && !ab.groups.contains_key(id) {
+            report("missing", format!("group {} is missing", id));
+        }
+    }
+
+    // merging twice is the same as once
+    for (name, merged_db, source, log) in [("A.merge(B)", &ab, &b, &log_ab), ("B.merge(A)", &ba, &a, &log_ba)] {
+        let mut again = merged_db.clone();
+        let second = again.merge(source).unwrap();
+        if again != *merged_db || !second.events.is_empty() {
+            report(
+                "twice",
+                format!(
+                    "{}: a second merge changed {}, and reported {:?} (the first reported {:?})",
+                    name,
+                    again != *merged_db,
+                    second.events,
+                    log.events
+                ),
+            );
+        }
+    }
+    problems
+}
+
+fn run_random_cases(moves: EntryMoves) {
+    let mut failures: Vec<(&'static str, String)> = Vec::new();
+    let mut failed_cases = Vec::new();
+    for case in 0..300u64 {
+        let problems = check_random_case(case, moves);
+        if !problems.is_empty() {
+            failed_cases.push(case);
+        }
+        failures.extend(
+            problems
+                .into_iter()
+                .map(|(kind, text)| (kind, format!("case {}: {}", case, text))),
+        );
+    }
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    for (kind, _) in &failures {
+        *kinds.entry(kind).or_default() += 1;
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of 300 cases failed ({:?}), by kind of problem {:?}; the first problems:\n{}",
+        failed_cases.len(),
+        failed_cases,
+        kinds,
+        failures
+            .iter()
+            .take(3)
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// Random edits on two copies of a database (an entry is moved the way this library does it, with
+/// a version of the entry filed in its history), then the merges: they do not panic, keep the
+/// references consistent, give the same result in both directions, are idempotent, lose nothing
+/// that was not deleted, and leave a tree.
+#[test]
+fn random_changes_on_two_sides_merge_soundly() {
+    run_random_cases(EntryMoves::Tracked);
+}
+
+/// The same, with entries moved without filing a version (as KeePassXC does).
+#[test]
+fn random_changes_with_untracked_moves_merge_soundly() {
+    run_random_cases(EntryMoves::Untracked);
+}
+
+/// The same, where no entry is moved: everything else (edits, moves of groups, new entries and
+/// groups, deletions, attachments) merges soundly.
+#[test]
+fn random_changes_without_entry_moves_merge_soundly() {
+    run_random_cases(EntryMoves::Never);
+}

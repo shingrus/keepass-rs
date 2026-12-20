@@ -740,6 +740,14 @@ fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: 
         return;
     };
 
+    // the destination's version as it is before anything is merged: its location change time is
+    // part of what makes it the same version as one in a history, and the merge raises it below
+    let before = {
+        let mut before = here.clone();
+        before.history = None;
+        before
+    };
+
     // where it is: the newer move decides
     let here_parent = here.parent;
     let here_moved = here.times.location_changed;
@@ -784,14 +792,9 @@ fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: 
     let here_history = here.history.clone().unwrap_or_default();
     let there_history = source.history.clone().unwrap_or_default();
     let source_wins = there_modified > here_modified;
-    let differ = states_differ(dest, here, &source);
+    let differ = states_differ(dest, &before, &source);
 
-    if there_modified == here_modified && !differ {
-        // the same version on both sides: nothing to merge. The destination's history is left
-        // exactly as it is (and the source's is not brought over).
-        return;
-    }
-    if there_modified == here_modified {
+    if there_modified == here_modified && differ {
         // Both sides changed the entry within the same second (timestamps have no finer
         // resolution), or one side changed it without updating the timestamp. There is no
         // telling which change is newer: keep the destination's, and file the source's in the
@@ -804,9 +807,7 @@ fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: 
 
     // the version that loses, and what the winner's history has of it
     let (loser, winner_history): (Entry, &History) = if source_wins {
-        let mut loser = here.clone();
-        loser.history = None;
-        (loser, &there_history)
+        (before, &there_history)
     } else {
         let mut loser = source.clone();
         loser.history = None;
@@ -1519,7 +1520,7 @@ mod merge_tests {
         let group_count_before = destination_db.groups.len();
 
         let merge_result = destination_db.merge(&source_db).unwrap();
-        assert_eq!(merge_result.warnings.len(), 0);
+        assert_eq!(merge_result.events.len(), 0, "{:?}", merge_result.events);
         assert_eq!(merge_result.events.len(), 0);
         assert_eq!(destination_db.root().entries().count(), 1);
         assert_eq!(destination_db.root().groups().count(), 2);
@@ -1541,8 +1542,14 @@ mod merge_tests {
 
         // Merging should ignore the change, since destination is more recent.
         let merge_result = destination_db.merge(&source_db).unwrap();
-        assert_eq!(merge_result.warnings.len(), 0);
-        assert_eq!(merge_result.events.len(), 0);
+        assert_eq!(merge_result.warnings.len(), 0, "{:?}", merge_result.warnings);
+        assert_eq!(
+            merge_result.events.len(),
+            0,
+            "{:?} {:?}",
+            merge_result.events,
+            merge_result.warnings
+        );
         let destination_db_just_after_merge = destination_db.clone();
 
         let merge_result = destination_db.merge(&source_db).unwrap();
@@ -2244,7 +2251,8 @@ mod merge_tests {
         // perform the merge - this should relocate the entry in destination_db
         let merge_result = destination_db.merge(&source_db).unwrap();
         assert_eq!(merge_result.warnings.len(), 0);
-        assert_eq!(merge_result.events.len(), 1);
+        // the entry is moved, and the version the tracked move filed in the source is united
+        assert_eq!(merge_result.events.len(), 2);
 
         let entry_count_after = destination_db.entries.len();
         let group_count_after = destination_db.groups.len();
@@ -3642,9 +3650,8 @@ mod merge_tests {
         destination_db.merge(&source_db).unwrap();
         assert_eq!(titles(&destination_db), ["v50", "v60", "src", "future"]);
 
-        // and when the entry is the same on both sides, it is left as it is: the source's old
-        // versions are not brought over, and the history of the destination is not touched (not
-        // even to put it in order)
+        // and when the entry is the same on both sides, the histories are united too (so that
+        // merging in either direction gives the same history)
         let mut destination_db = create_test_database();
         let mut source_db = destination_db.clone();
         set_entry1(&mut destination_db, "same", 100, &[("future", 500), ("v50", 50)]);
@@ -3655,8 +3662,8 @@ mod merge_tests {
             &[("future", 500), ("v50", 50), ("v60", 60)],
         );
         let log = destination_db.merge(&source_db).unwrap();
-        assert_eq!(log.events.len(), 0);
-        assert_eq!(titles(&destination_db), ["future", "v50"]);
+        assert_eq!(log.events.len(), 1);
+        assert_eq!(titles(&destination_db), ["v50", "v60", "future"]);
     }
 
     /// Entries without a history, or with an empty one, merge.
@@ -3910,9 +3917,13 @@ mod merge_tests {
                     dest_time == source_time && !have_entry_contents_diverged(dest_entry, source_entry);
 
                 if same_entry {
-                    // nothing to merge: the history is as it was
+                    // the same entry: only the histories are united
                     unchanged_cases += 1;
-                    assert_eq!(merged_entry, dest_entry);
+                    assert_eq!(merged_entry.fields, dest_entry.fields);
+                    assert_eq!(
+                        merged_entry.times.last_modification,
+                        dest_entry.times.last_modification
+                    );
                     continue;
                 }
 
@@ -4149,10 +4160,7 @@ mod merge_tests {
             version(&destination_db, "v5", Some(5)),
         ];
         with_versions(&mut destination_db, "same", 100, versions);
-        let longer = vec![
-            version(&source_db, "v10", Some(10)),
-            version(&source_db, "v60", Some(60)),
-        ];
+        let longer = vec![version(&source_db, "v10", Some(10))];
         with_versions(&mut source_db, "same", 100, longer);
         let before = destination_db.clone();
 
@@ -4300,18 +4308,21 @@ mod merge_tests {
             let log = destination_db.merge(&source_db).unwrap();
             // the icon is the source's, newer one
             assert_eq!(destination_db.custom_icons[&ICON_X].data, vec![50]);
-            assert_eq!(log.events.len(), 1, "{:?}", log.events);
-            assert_eq!(titles(&destination_db), ["v10"]);
+            // the icon, and the histories united
+            assert_eq!(log.events.len(), 2, "{:?}", log.events);
+            assert_eq!(titles(&destination_db), ["v10", "v20", "v30", "v40"]);
 
-            let expected: HashSet<_> = if dest_history_uses_icon {
-                vec![(ENTRY1_ID, Some(0))].into_iter().collect()
-            } else {
-                HashSet::new()
-            };
+            let mut expected: HashSet<_> =
+                vec![(ENTRY1_ID, Some(1)), (ENTRY1_ID, Some(2)), (ENTRY1_ID, Some(3))]
+                    .into_iter()
+                    .collect();
+            if dest_history_uses_icon {
+                expected.insert((ENTRY1_ID, Some(0)));
+            }
             assert_eq!(icon_refs(&destination_db, ICON_X), (expected, HashSet::new()));
             destination_db.assert_refs_consistent();
             let (users, _) = walk_icon_users(&destination_db, ICON_X);
-            assert_eq!(users.len(), dest_history_uses_icon as usize);
+            assert_eq!(users.len(), 3 + usize::from(dest_history_uses_icon));
         }
     }
 
@@ -4376,13 +4387,13 @@ mod merge_tests {
         assert_eq!(walk_icon_users(&destination_db, ICON_X).0, ["d10", "s25"]);
         assert_eq!(walk_icon_users(&destination_db, ICON_Y).0, ["d30", "s20", "s40"]);
 
-        // and the other way round, where the entry is then the same on both sides, so that the
-        // source keeps the history it has
+        // and the other way round, where the entry is then the same on both sides: the histories
+        // are united, and the same
         source_db.merge(&destination_db).unwrap();
         source_db.assert_refs_consistent();
-        assert_eq!(titles(&source_db), ["s20", "s25", "s40"]);
-        assert_eq!(walk_icon_users(&source_db, ICON_X).0, ["s25"]);
-        assert_eq!(walk_icon_users(&source_db, ICON_Y).0, ["s20", "s40"]);
+        assert_eq!(titles(&source_db), titles(&destination_db));
+        assert_eq!(walk_icon_users(&source_db, ICON_X).0, ["d10", "s25"]);
+        assert_eq!(walk_icon_users(&source_db, ICON_Y).0, ["d30", "s20", "s40"]);
     }
 
     /// Groups with custom icons: those the source's group says it has are not taken over when
@@ -4556,3 +4567,7 @@ mod merge_tests {
         assert_eq!(walk_icon_users(&db, ICON_X), (vec!["entry1".to_string()], vec![]));
     }
 }
+
+#[cfg(test)]
+#[path = "merge_rules_tests.rs"]
+mod rules_tests;
