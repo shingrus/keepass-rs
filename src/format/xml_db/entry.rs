@@ -91,6 +91,8 @@ impl Entry {
             let icon_id = crate::db::CustomIconId::from_uuid(ci.0);
             custom_icons.contains_key(&icon_id).then_some(icon_id)
         }) {
+            // A file can name a built-in icon next to the custom one; keep it for writing back.
+            target.fallback_icon_id = self.icon_id;
             Some(crate::db::Icon::Custom(ci))
         } else {
             self.icon_id.map(crate::db::Icon::BuiltIn)
@@ -160,7 +162,7 @@ impl Entry {
         inner_encryptor: &mut dyn Cipher,
     ) -> Result<Self, CryptographyError> {
         let (icon_id, custom_icon_uuid) = match db.icon {
-            Some(crate::db::Icon::Custom(cid)) => (None, Some(UUID(cid.uuid()))),
+            Some(crate::db::Icon::Custom(cid)) => (db.fallback_icon_id, Some(UUID(cid.uuid()))),
             Some(crate::db::Icon::BuiltIn(i)) => (Some(i), None),
             _ => (None, None),
         };

@@ -184,7 +184,7 @@ impl AttachmentMut<'_> {
                 }
 
                 for name in attachments_to_remove {
-                    entry.attachments.remove(&name);
+                    entry.attachments.shift_remove(&name);
                 }
             },
             true,

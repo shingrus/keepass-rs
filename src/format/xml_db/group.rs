@@ -91,13 +91,16 @@ impl Group {
             let icon_id = crate::db::CustomIconId::from_uuid(ci.0);
             custom_icons.contains_key(&icon_id).then_some(icon_id)
         }) {
+            // A file can name a built-in icon next to the custom one; keep it for writing back.
+            target.fallback_icon_id = self.icon_id;
             Some(crate::db::Icon::Custom(ci))
         } else {
             self.icon_id.map(crate::db::Icon::BuiltIn)
         };
 
         target.times = self.times.map(|t| t.into()).unwrap_or_default();
-        target.is_expanded = self.is_expanded.unwrap_or_default();
+        // KeePass shows a group expanded unless the file says otherwise.
+        target.is_expanded = self.is_expanded.unwrap_or(true);
         target.default_autotype_sequence = self.default_auto_type_sequence;
         target.enable_autotype = self.enable_auto_type;
         target.enable_searching = self.enable_searching;
@@ -147,7 +150,7 @@ impl Group {
         };
 
         let (icon_id, custom_icon_uuid) = match source.icon {
-            Some(crate::db::Icon::Custom(cid)) => (None, Some(UUID(cid.uuid()))),
+            Some(crate::db::Icon::Custom(cid)) => (source.fallback_icon_id, Some(UUID(cid.uuid()))),
             Some(crate::db::Icon::BuiltIn(i)) => (Some(i), None),
             _ => (None, None),
         };

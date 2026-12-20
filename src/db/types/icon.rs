@@ -209,7 +209,7 @@ impl CustomIconMut<'_> {
         self.foreach_entry_mut(
             |mut entry| {
                 if entry.icon == Some(Icon::Custom(id)) {
-                    entry.icon = None;
+                    entry.icon = entry.fallback_icon_id.take().map(Icon::BuiltIn);
                 }
             },
             true,
@@ -217,7 +217,7 @@ impl CustomIconMut<'_> {
 
         self.foreach_group_mut(|mut group| {
             if group.icon == Some(Icon::Custom(id)) {
-                group.icon = None;
+                group.icon = group.fallback_icon_id.take().map(Icon::BuiltIn);
             }
         });
 

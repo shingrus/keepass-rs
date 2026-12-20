@@ -236,7 +236,7 @@ fn parse_entries(
     data: &mut &[u8],
 ) -> Result<(), DatabaseOpenError> {
     let mut parsing_gid: Option<u32> = None;
-    let mut parsing_fields: HashMap<String, Value<String>> = HashMap::new();
+    let mut parsing_fields: indexmap::IndexMap<String, Value<String>> = indexmap::IndexMap::new();
 
     let mut parsing_binary_desc: Option<String> = None;
     let mut parsing_binary_data: Option<Vec<u8>> = None;

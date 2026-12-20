@@ -213,6 +213,7 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
             dest_group.notes = source.notes.clone();
             dest_group.tags = source.tags.clone();
             dest_group.icon = source.icon.clone();
+            dest_group.fallback_icon_id = source.fallback_icon_id;
             dest_group.custom_data = source.custom_data.clone();
             dest_group.is_expanded = source.is_expanded;
             dest_group.default_autotype_sequence = source.default_autotype_sequence.clone();
@@ -373,6 +374,7 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
         dest.notes = source.notes.clone();
         dest.tags = source.tags.clone();
         dest.icon = source.icon.clone();
+        dest.fallback_icon_id = source.fallback_icon_id;
         dest.custom_data = source.custom_data.clone();
         dest.times.last_modification = source.times.last_modification.or(dest.times.last_modification);
         dest.times.expiry = source.times.expiry;
@@ -459,7 +461,7 @@ impl<'a> AttachmentImport<'a> {
     }
 
     fn import_attachments(&mut self, dest_db: &mut Database, entry: &mut Entry) {
-        let names: Vec<(String, AttachmentId)> = entry.attachments.drain().collect();
+        let names: Vec<(String, AttachmentId)> = entry.attachments.drain(..).collect();
         for (name, source_id) in names {
             // an attachment missing from the source database has no data to bring over
             if let Some(dest_id) = self.import_id(dest_db, source_id) {
@@ -688,6 +690,7 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
             dest_entry.tags = source_entry.tags.clone();
             dest_entry.custom_data = source_entry.custom_data.clone();
             dest_entry.icon = source_entry.icon.clone();
+            dest_entry.fallback_icon_id = source_entry.fallback_icon_id;
             dest_entry.foreground_color = source_entry.foreground_color.clone();
             dest_entry.background_color = source_entry.background_color.clone();
             dest_entry.override_url = source_entry.override_url.clone();

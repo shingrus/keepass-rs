@@ -3,6 +3,7 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
+use indexmap::IndexMap;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -58,7 +59,9 @@ pub struct Entry {
     /// the key-value fields of this entry, such as username and password.
     ///
     /// Common field names are available in [crate::db::fields].
-    pub fields: HashMap<String, Value<String>>,
+    ///
+    /// Fields keep the order they have in the file, and new fields are added at the end.
+    pub fields: IndexMap<String, Value<String>>,
 
     /// AutoType settings for this entry
     pub autotype: Option<AutoType>,
@@ -74,6 +77,10 @@ pub struct Entry {
 
     pub(crate) icon: Option<Icon>,
 
+    /// The built-in icon ID a file stores next to a custom icon. Clients show it when the custom
+    /// icon is not available.
+    pub(crate) fallback_icon_id: Option<usize>,
+
     /// foreground color for this entry
     pub foreground_color: Option<Color>,
 
@@ -86,8 +93,9 @@ pub struct Entry {
     /// whether to enable password quality check for this entry
     pub quality_check: bool,
 
-    /// attachments associated with this entry, mapped by attachment name to attachment ID
-    pub(crate) attachments: HashMap<String, AttachmentId>,
+    /// attachments associated with this entry, mapped by attachment name to attachment ID, in the
+    /// order they have in the file
+    pub(crate) attachments: IndexMap<String, AttachmentId>,
 
     /// Identifier of the group that the Entry was previously contained in
     pub(crate) previous_parent_group: Option<GroupId>,
@@ -105,17 +113,18 @@ impl Entry {
         Entry {
             id,
             parent,
-            fields: HashMap::new(),
+            fields: IndexMap::new(),
             autotype: None,
             tags: Vec::new(),
             times: Times::new(),
             custom_data: HashMap::new(),
             icon: None,
+            fallback_icon_id: None,
             foreground_color: None,
             background_color: None,
             override_url: None,
             quality_check: true,
-            attachments: HashMap::new(),
+            attachments: IndexMap::new(),
             history: Some(History::default()),
             previous_parent_group: None,
         }
@@ -468,7 +477,7 @@ impl EntryMut<'_> {
 
         // remove the attachment reference from this version; the attachment stays for as
         // long as another version of the entry, or another entry, still refers to it
-        if let Some(attachment_id) = self.attachments.remove(name) {
+        if let Some(attachment_id) = self.attachments.shift_remove(name) {
             self.database.sync_attachment_refs(id, [attachment_id]);
         }
     }
@@ -488,7 +497,7 @@ impl EntryMut<'_> {
         }
 
         for name in names_to_remove {
-            self.attachments.remove(&name);
+            self.attachments.shift_remove(&name);
         }
 
         self.database.sync_attachment_refs(id, [attachment_id]);
@@ -509,6 +518,16 @@ impl EntryMut<'_> {
         }
 
         self.icon = None;
+        self.fallback_icon_id = None;
+    }
+
+    /// The built-in icon to fall back to once a custom icon replaces the current icon.
+    fn icon_fallback(&self) -> Option<usize> {
+        match self.icon {
+            Some(Icon::BuiltIn(icon_id)) => Some(icon_id),
+            Some(Icon::Custom(_)) => self.fallback_icon_id,
+            None => None,
+        }
     }
 
     /// Set a built-in icon for this entry by its ID, removing any existing icon.
@@ -519,6 +538,7 @@ impl EntryMut<'_> {
 
     /// Set a custom icon for this entry by its ID, removing any existing icon.
     pub fn set_icon_custom(&mut self, custom_icon_id: CustomIconId) -> Result<(), CustomIconNotFoundError> {
+        let fallback = self.icon_fallback();
         self.set_icon_none();
 
         let id = self.id;
@@ -532,6 +552,7 @@ impl EntryMut<'_> {
         custom_icon.entries.insert((id, history_index));
 
         self.icon = Some(Icon::Custom(custom_icon_id));
+        self.fallback_icon_id = fallback;
 
         Ok(())
     }
@@ -539,6 +560,7 @@ impl EntryMut<'_> {
     /// Set a custom icon for this entry by providing the raw data, removing any existing icon.
     /// Returns a mutable reference to the newly created custom icon.
     pub fn set_icon_custom_new(&mut self, data: Vec<u8>) -> CustomIconMut<'_> {
+        let fallback = self.icon_fallback();
         self.set_icon_none();
 
         let custom_icon_id = CustomIconId::new();
@@ -559,6 +581,7 @@ impl EntryMut<'_> {
         );
 
         self.icon = Some(Icon::Custom(custom_icon_id));
+        self.fallback_icon_id = fallback;
 
         CustomIconMut::new(self.database, custom_icon_id)
     }

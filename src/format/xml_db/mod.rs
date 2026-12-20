@@ -490,4 +490,87 @@ mod tests {
         let xml = quick_xml::se::to_string_with_root("DeletedObjects", &kdbx.root.deleted_objects).unwrap();
         assert!(xml.contains("<DeletionTime>io8Y4g4AAAA=</DeletionTime>"));
     }
+
+    /// What other clients wrote must come back out the way it went in: the order of an entry's
+    /// fields and attachments, and the built-in icon stored next to a custom icon. A group that
+    /// does not say whether it is expanded is expanded.
+    #[cfg(feature = "save_kdbx4")]
+    #[test]
+    fn order_fallback_icon_and_expanded_default_survive_a_round_trip() {
+        let cipher = || {
+            crate::config::InnerCipherConfig::ChaCha20
+                .get_cipher(b"key")
+                .unwrap()
+        };
+
+        let xml = r#"<KeePassFile>
+            <Meta><CustomIcons><Icon><UUID>EBESExQVFhcYGRobHB0eHw==</UUID><Data>aWNvbg==</Data></Icon></CustomIcons></Meta>
+            <Root><Group>
+                <UUID>tP/vJ/3uSHyomfPZ4dXVlg==</UUID><Name>Root</Name>
+                <IconID>49</IconID><CustomIconUUID>EBESExQVFhcYGRobHB0eHw==</CustomIconUUID>
+                <Entry>
+                    <UUID>AAECAwQFBgcICQoLDA0ODw==</UUID>
+                    <IconID>12</IconID><CustomIconUUID>EBESExQVFhcYGRobHB0eHw==</CustomIconUUID>
+                    <String><Key>Zeta</Key><Value>1</Value></String>
+                    <String><Key>Title</Key><Value>2</Value></String>
+                    <String><Key>Alpha</Key><Value>3</Value></String>
+                    <String><Key>Middle</Key><Value>4</Value></String>
+                    <Binary><Key>z.txt</Key><Value Ref="0"/></Binary>
+                    <Binary><Key>a.txt</Key><Value Ref="1"/></Binary>
+                    <Binary><Key>m.txt</Key><Value Ref="2"/></Binary>
+                </Entry>
+            </Group></Root></KeePassFile>"#;
+        let attachments = [
+            Value::unprotected(b"z".to_vec()),
+            Value::unprotected(b"a".to_vec()),
+            Value::unprotected(b"m".to_vec()),
+        ];
+
+        let db = parse_xml(xml.as_bytes(), &attachments, &mut *cipher()).unwrap();
+
+        assert!(db.root().is_expanded);
+        let entry = db.entries.values().next().unwrap();
+        let fields: Vec<&str> = entry.fields.keys().map(String::as_str).collect();
+        assert_eq!(fields, ["Zeta", "Title", "Alpha", "Middle"]);
+
+        let (written, _) = to_xml(&db, &mut *cipher()).unwrap();
+        let written = String::from_utf8(written).unwrap();
+        let position = |needle: &str| {
+            written
+                .find(needle)
+                .unwrap_or_else(|| panic!("{} is missing from {}", needle, written))
+        };
+
+        let keys = ["Zeta", "Title", "Alpha", "Middle", "z.txt", "a.txt", "m.txt"];
+        let positions: Vec<usize> = keys
+            .iter()
+            .map(|k| position(&format!("<Key>{k}</Key>")))
+            .collect();
+        assert!(positions.is_sorted(), "order changed: {}", written);
+
+        position("<IconID>49</IconID><CustomIconUUID>EBESExQVFhcYGRobHB0eHw==</CustomIconUUID>");
+        position("<IconID>12</IconID><CustomIconUUID>EBESExQVFhcYGRobHB0eHw==</CustomIconUUID>");
+        position("<IsExpanded>True</IsExpanded>");
+    }
+
+    /// Removing a custom icon leaves the built-in icon the file stored next to it.
+    #[test]
+    fn removing_a_custom_icon_falls_back_to_the_built_in_icon() {
+        let mut db = crate::db::Database::new();
+        let entry_id = {
+            let mut root = db.root_mut();
+            let mut entry = root.add_entry();
+            entry.set_icon_builtin(12);
+            entry.set_icon_custom_new(b"icon".to_vec());
+            entry.id()
+        };
+        assert_eq!(db.entry(entry_id).unwrap().fallback_icon_id, Some(12));
+
+        let icon_id = db.entry(entry_id).unwrap().custom_icon().unwrap().id();
+        db.custom_icon_mut(icon_id).unwrap().remove();
+
+        let entry = db.entry(entry_id).unwrap();
+        assert_eq!(entry.icon(), Some(&crate::db::Icon::BuiltIn(12)));
+        assert_eq!(entry.fallback_icon_id, None);
+    }
 }
