@@ -10,9 +10,9 @@ use uuid::Uuid;
 use crate::{
     db::{
         attachment::{AttachmentMut, AttachmentRef},
-        fields, Attachment, AttachmentId, AutoType, Color, CustomDataItem, CustomIcon, CustomIconId,
-        CustomIconMut, CustomIconNotFoundError, CustomIconRef, GroupId, GroupMut, GroupRef, History, Icon,
-        Times, Value,
+        fields, Attachment, AttachmentId, AttachmentNotFoundError, AutoType, Color, CustomDataItem, CustomIcon,
+        CustomIconId, CustomIconMut, CustomIconNotFoundError, CustomIconRef, GroupId, GroupMut, GroupRef,
+        History, Icon, Times, Value,
     },
     Database,
 };
@@ -138,6 +138,31 @@ impl Entry {
     /// Get the icon of this entry, if it exists
     pub fn icon(&self) -> Option<&Icon> {
         self.icon.as_ref()
+    }
+
+    /// Get the number of the built-in icon this entry has, whether or not it also has a custom
+    /// icon.
+    ///
+    /// A file stores a built-in icon number (`IconID`) for every entry, also for one that has a
+    /// custom icon, where clients show it when the custom icon is not available. [Entry::icon]
+    /// returns only the custom icon in that case; this returns the stored number:
+    ///
+    /// - for an entry with a built-in icon, the number of that icon,
+    /// - for an entry with a custom icon, the built-in number stored next to it (`None` if the
+    ///   file stored none),
+    /// - for an entry without an icon, `None`.
+    ///
+    /// Setting a custom icon ([EntryMut::set_icon_custom], [EntryMut::set_icon_custom_new]) keeps
+    /// this number: the built-in icon the entry had becomes the one stored next to the custom one,
+    /// and an entry that already had a custom icon keeps the number it had. Removing the icon
+    /// ([EntryMut::set_icon_none]) or setting a built-in one ([EntryMut::set_icon_builtin])
+    /// replaces it.
+    pub fn builtin_icon(&self) -> Option<usize> {
+        match self.icon {
+            Some(Icon::BuiltIn(icon_id)) => Some(icon_id),
+            Some(Icon::Custom(_)) => self.fallback_icon_id,
+            None => None,
+        }
     }
 
     /// Get a field by name, taking care of unprotecting Protected values automatically
@@ -464,22 +489,96 @@ impl EntryMut<'_> {
     }
 
     /// Add an attachment to this entry with the given name and data.
+    ///
+    /// The data is stored as a new item in the database's attachment pool, also when the pool
+    /// already holds the same bytes: to share an item between entries instead, find it with
+    /// [Database::find_attachment] and use [EntryMut::add_attachment_shared].
+    ///
+    /// An attachment this entry already has under the name is replaced: if nothing else (no other
+    /// name, version or entry) uses it any more, it is removed from the database.
     pub fn add_attachment(&mut self, name: impl Into<String>, data: Value<Vec<u8>>) -> AttachmentMut<'_> {
         let id = AttachmentId::next_free(self.database);
 
-        let entries: HashSet<(EntryId, Option<usize>)> =
-            vec![(self.id, self.history_index)].into_iter().collect();
-
-        self.database
-            .attachments
-            .insert(id, Attachment { id, entries, data });
-
-        if let Some(old_id) = self.attachments.insert(name.into(), id) {
-            // if there was an old attachment with this name, remove it
-            self.remove_attachment_by_id(old_id);
-        }
+        self.database.attachments.insert(
+            id,
+            Attachment {
+                id,
+                entries: HashSet::new(),
+                data,
+            },
+        );
+        self.point_at_attachment(name.into(), id);
 
         AttachmentMut::new(self.database, id)
+    }
+
+    /// Add an attachment to this entry with the given name that is an attachment of the database
+    /// already: the entry shares the item in the attachment pool with whatever else uses it (other
+    /// entries, the history of this one), instead of storing a copy of its data. This is what
+    /// makes duplicating an entry, or restoring a version from its history, cost nothing in the
+    /// size of the file. Use [Database::find_attachment] to look for an item with the content you
+    /// have, and [Attachment::id] of an attachment of another entry to share that one.
+    ///
+    /// The attachment's back-references are updated, so it stays in the database for as long as
+    /// any version of any entry uses it: removing it from one entry with
+    /// [EntryMut::remove_attachment_by_name] or [EntryMut::remove_attachment_by_id] (or removing
+    /// that entry) does not remove it from the others. [AttachmentMut::remove] does the opposite:
+    /// it removes the item from **every** entry and history version that uses it. To detach one
+    /// entry only, use the former.
+    ///
+    /// An attachment this entry already has under the name is replaced, as in
+    /// [EntryMut::add_attachment]. The data of a shared attachment is the same for everyone who
+    /// uses it: changing it through [AttachmentMut] changes it for all of them.
+    ///
+    /// Attachment IDs are reused: the lowest free ID is handed out when an attachment is added,
+    /// so an [AttachmentId] that was kept across a removal (or across
+    /// [Database::deduplicate_attachments]) can name different content later. An ID is valid only
+    /// until the next removal or deduplication; to find an item by what it holds, look it up
+    /// again with [Database::find_attachment].
+    ///
+    /// Returns [AttachmentNotFoundError] (and changes nothing) if the database has no attachment
+    /// with this ID.
+    ///
+    /// # Restoring a version from the history
+    ///
+    /// To restore a version from the history of an entry, share the attachments of that version
+    /// with the entry. But [EntryMut::track_changes] files a version of the entry and enforces
+    /// the history limits at once, which can prune the very version that is being restored, and
+    /// with it an attachment only that version used: the ID is gone by the time
+    /// [EntryTrack::add_attachment_shared] runs, and it returns [AttachmentNotFoundError]. Add
+    /// the shared references the entry needs to the current entry (with this method) **before**
+    /// the tracked edit is started, or clone the data first.
+    pub fn add_attachment_shared(
+        &mut self,
+        name: impl Into<String>,
+        id: AttachmentId,
+    ) -> Result<AttachmentMut<'_>, AttachmentNotFoundError> {
+        if !self.database.attachments.contains_key(&id) {
+            return Err(AttachmentNotFoundError(id));
+        }
+        self.point_at_attachment(name.into(), id);
+
+        Ok(AttachmentMut::new(self.database, id))
+    }
+
+    /// Make the attachment `name` of this version of the entry refer to the pool item `id`, which
+    /// exists, and bring the back-references in line: that of `id` gets this version, and what the
+    /// name referred to before is removed from the database if nothing uses it any more.
+    fn point_at_attachment(&mut self, name: String, id: AttachmentId) {
+        let entry_id = self.id;
+        let history_index = self.history_index;
+
+        if let Some(attachment) = self.database.attachments.get_mut(&id) {
+            attachment.entries.insert((entry_id, history_index));
+        }
+
+        // Only the name is replaced: the old attachment may be under other names of this entry as
+        // well (a shared one can be), and those keep it.
+        if let Some(old_id) = self.attachments.insert(name, id) {
+            if old_id != id {
+                self.database.sync_attachment_refs(entry_id, [old_id]);
+            }
+        }
     }
 
     /// Remove an attachment by name from this entry.
@@ -534,15 +633,6 @@ impl EntryMut<'_> {
         self.fallback_icon_id = None;
     }
 
-    /// The built-in icon to fall back to once a custom icon replaces the current icon.
-    fn icon_fallback(&self) -> Option<usize> {
-        match self.icon {
-            Some(Icon::BuiltIn(icon_id)) => Some(icon_id),
-            Some(Icon::Custom(_)) => self.fallback_icon_id,
-            None => None,
-        }
-    }
-
     /// Set a built-in icon for this entry by its ID, removing any existing icon.
     pub fn set_icon_builtin(&mut self, icon_id: usize) {
         self.set_icon_none();
@@ -550,19 +640,23 @@ impl EntryMut<'_> {
     }
 
     /// Set a custom icon for this entry by its ID, removing any existing icon.
+    ///
+    /// The built-in icon number the entry has ([Entry::builtin_icon]) is kept: it is stored next to
+    /// the custom icon. If the database has no such custom icon, the entry is left as it was.
     pub fn set_icon_custom(&mut self, custom_icon_id: CustomIconId) -> Result<(), CustomIconNotFoundError> {
-        let fallback = self.icon_fallback();
+        if !self.database.custom_icons.contains_key(&custom_icon_id) {
+            return Err(CustomIconNotFoundError(custom_icon_id));
+        }
+        let fallback = self.builtin_icon();
         self.set_icon_none();
 
         let id = self.id;
         let history_index = self.history_index;
 
-        let mut custom_icon = self
-            .database
-            .custom_icon_mut(custom_icon_id)
-            .ok_or(CustomIconNotFoundError(custom_icon_id))?;
-
-        custom_icon.entries.insert((id, history_index));
+        // the icon exists (checked above), and letting go of the old icon does not remove it
+        if let Some(custom_icon) = self.database.custom_icons.get_mut(&custom_icon_id) {
+            custom_icon.entries.insert((id, history_index));
+        }
 
         self.icon = Some(Icon::Custom(custom_icon_id));
         self.fallback_icon_id = fallback;
@@ -572,8 +666,11 @@ impl EntryMut<'_> {
 
     /// Set a custom icon for this entry by providing the raw data, removing any existing icon.
     /// Returns a mutable reference to the newly created custom icon.
+    ///
+    /// The built-in icon number the entry has ([Entry::builtin_icon]) is kept, as in
+    /// [EntryMut::set_icon_custom].
     pub fn set_icon_custom_new(&mut self, data: Vec<u8>) -> CustomIconMut<'_> {
-        let fallback = self.icon_fallback();
+        let fallback = self.builtin_icon();
         self.set_icon_none();
 
         let custom_icon_id = CustomIconId::new();
@@ -807,6 +904,30 @@ impl EntryTrack<'_> {
         AttachmentMut::new(self.database, id)
     }
 
+    /// Add an attachment that is an attachment of the database already, tracking changes. See
+    /// [EntryMut::add_attachment_shared], also for what an [AttachmentId] is valid for.
+    ///
+    /// Beware when the ID comes from a version in the history of this entry (restoring it): the
+    /// tracked edit this belongs to was started with [EntryMut::track_changes], which files a
+    /// version and enforces the history limits at once, and can have pruned that version together
+    /// with an attachment only it used. The ID is then gone and this returns
+    /// [AttachmentNotFoundError]. Add the shared references to the current entry before starting
+    /// the tracked edit, or clone the data first.
+    pub fn add_attachment_shared(
+        &mut self,
+        name: impl Into<String>,
+        id: AttachmentId,
+    ) -> Result<AttachmentMut<'_>, AttachmentNotFoundError> {
+        if !self.database.attachments.contains_key(&id) {
+            return Err(AttachmentNotFoundError(id));
+        }
+        self.times.last_modification = Some(Times::now());
+        let mut this = self.as_mut();
+        this.add_attachment_shared(name, id)?;
+
+        Ok(AttachmentMut::new(self.database, id))
+    }
+
     /// Remove the entry's icon, tracking changes.
     pub fn set_icon_none(&mut self) {
         let mut this = self.as_mut();
@@ -830,7 +951,11 @@ impl EntryTrack<'_> {
     }
 
     /// Set a custom icon for this entry by providing the raw data, tracking changes. Returns a mutable reference to the newly created custom icon.
+    ///
+    /// The built-in icon number the entry has ([Entry::builtin_icon]) is kept, as in
+    /// [EntryMut::set_icon_custom].
     pub fn set_icon_custom_new(&mut self, data: Vec<u8>) -> CustomIconMut<'_> {
+        let fallback = self.builtin_icon();
         self.set_icon_none();
 
         let custom_icon_id = CustomIconId::new();
@@ -851,6 +976,8 @@ impl EntryTrack<'_> {
         );
 
         self.icon = Some(Icon::Custom(custom_icon_id));
+        self.fallback_icon_id = fallback;
+        self.times.last_modification = Some(Times::now());
 
         CustomIconMut::new(self.database, custom_icon_id)
     }
@@ -961,5 +1088,93 @@ mod tests {
 
         assert_eq!(db.num_entries(), 0);
         assert_eq!(db.num_attachments(), 0);
+    }
+
+    #[test]
+    fn builtin_icon_is_the_number_stored_with_or_without_a_custom_icon() {
+        let mut db = Database::new();
+        let id = db.root_mut().add_entry().id();
+        assert_eq!(db.entry(id).unwrap().builtin_icon(), None);
+
+        db.entry_mut(id).unwrap().set_icon_builtin(7);
+        assert_eq!(db.entry(id).unwrap().builtin_icon(), Some(7));
+
+        // the number stays when a custom icon takes the place of the built-in one
+        let icon = db.entry_mut(id).unwrap().set_icon_custom_new(vec![1, 2, 3]).id();
+        let entry = db.entry(id).unwrap();
+        assert_eq!(entry.icon(), Some(&crate::db::Icon::Custom(icon)));
+        assert_eq!(entry.builtin_icon(), Some(7));
+
+        // and when another custom icon replaces that one
+        db.entry_mut(id).unwrap().set_icon_custom_new(vec![4]);
+        assert_eq!(db.entry(id).unwrap().builtin_icon(), Some(7));
+        db.entry_mut(id).unwrap().set_icon_custom(icon).unwrap();
+        assert_eq!(db.entry(id).unwrap().builtin_icon(), Some(7));
+
+        // also when it is the tracked variant that does it
+        db.entry_mut(id)
+            .unwrap()
+            .track_changes()
+            .set_icon_custom_new(vec![5]);
+        assert_eq!(db.entry(id).unwrap().builtin_icon(), Some(7));
+
+        // a built-in icon, or none, replaces it
+        db.entry_mut(id).unwrap().set_icon_builtin(3);
+        assert_eq!(db.entry(id).unwrap().builtin_icon(), Some(3));
+        db.entry_mut(id).unwrap().set_icon_custom_new(vec![6]);
+        db.entry_mut(id).unwrap().set_icon_none();
+        assert_eq!(db.entry(id).unwrap().builtin_icon(), None);
+
+        // a custom icon on an entry without an icon has no number
+        db.entry_mut(id).unwrap().set_icon_custom_new(vec![8]);
+        assert_eq!(db.entry(id).unwrap().builtin_icon(), None);
+    }
+
+    #[test]
+    fn every_tracked_icon_setter_updates_the_last_modification_time() {
+        let long_ago = chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let mut db = Database::new();
+        let id = db.root_mut().add_entry().id();
+        let icon = db.entry_mut(id).unwrap().set_icon_custom_new(vec![1]).id();
+
+        macro_rules! updates_time {
+            ($set:expr) => {{
+                db.entry_mut(id).unwrap().times.last_modification = Some(long_ago);
+                $set(&mut db.entry_mut(id).unwrap().track_changes());
+                let time = db.entry(id).unwrap().times.last_modification;
+                assert!(time > Some(long_ago), "{:?}", time);
+            }};
+        }
+        updates_time!(|e: &mut super::EntryTrack<'_>| e.set_icon_none());
+        updates_time!(|e: &mut super::EntryTrack<'_>| e.set_icon_builtin(3));
+        updates_time!(|e: &mut super::EntryTrack<'_>| e.set_icon_custom(icon).unwrap());
+        updates_time!(|e: &mut super::EntryTrack<'_>| {
+            e.set_icon_custom_new(vec![2]);
+        });
+    }
+
+    #[test]
+    fn a_missing_custom_icon_leaves_the_icon_of_the_entry_alone() {
+        let mut db = Database::new();
+        let id = db.root_mut().add_entry().id();
+        db.entry_mut(id).unwrap().set_icon_builtin(7);
+        let missing = {
+            let mut other = Database::new();
+            let other_id = other.root_mut().add_entry().id();
+            other
+                .entry_mut(other_id)
+                .unwrap()
+                .set_icon_custom_new(vec![1])
+                .id()
+        };
+
+        assert!(db.entry_mut(id).unwrap().set_icon_custom(missing).is_err());
+
+        let entry = db.entry(id).unwrap();
+        assert_eq!(entry.icon(), Some(&crate::db::Icon::BuiltIn(7)));
+        assert_eq!(entry.builtin_icon(), Some(7));
     }
 }

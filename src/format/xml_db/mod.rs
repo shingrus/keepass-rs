@@ -599,6 +599,51 @@ impl KeePassFile {
     }
 }
 
+/// Whether XML 1.0 can hold the character: a tab, a line feed, a carriage return, and everything
+/// from U+0020 up, except the noncharacters U+FFFE and U+FFFF (the surrogates are not characters
+/// of a Rust string).
+#[cfg(feature = "save_kdbx4")]
+pub(crate) fn is_xml10_char(c: char) -> bool {
+    !matches!(c, '\u{0}'..='\u{8}' | '\u{B}' | '\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')
+}
+
+/// The text without the characters XML 1.0 cannot hold: U+0000 to U+0008, U+000B, U+000C,
+/// U+000E to U+001F, U+FFFE and U+FFFF.
+///
+/// A document with one of them is not well-formed, and KeePassXC refuses to open it ("XML error"),
+/// so a writer has to leave them out, as KeePassXC does when it writes a file. This borrows the
+/// text when there is nothing to remove.
+#[cfg(feature = "save_kdbx4")]
+pub(crate) fn strip_invalid_xml_chars(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().all(is_xml10_char) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.chars().filter(|c| is_xml10_char(*c)).collect())
+    }
+}
+
+/// Serialize a part of the document to XML, the way every part of it is written (the whole
+/// document is written with this and nothing else), without the characters XML 1.0 cannot hold
+/// in any text or attribute value (see [`strip_invalid_xml_chars`]).
+///
+/// Protected values are not affected: they are encrypted and base64-encoded before they get here,
+/// so the XML holds only base64, and the text itself is not part of the XML. A client reads the
+/// text back from the decrypted bytes, not from XML, so it keeps every character.
+///
+/// The markup that serialization adds has none of these characters, and the characters of an
+/// element name or an attribute name cannot be any of them either, so removing them from the
+/// serialized text removes them from the values and from nothing else. The text is serialized as
+/// it is when it has none.
+#[cfg(feature = "save_kdbx4")]
+fn to_xml_string<T: Serialize + ?Sized>(root: &str, value: &T) -> Result<String, quick_xml::SeError> {
+    let xml = quick_xml::se::to_string_with_root(root, value)?;
+    let stripped = match strip_invalid_xml_chars(&xml) {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(stripped) => Some(stripped),
+    };
+    Ok(stripped.unwrap_or(xml))
+}
+
 /// A group that is being written: what is left to write of it
 #[cfg(feature = "save_kdbx4")]
 struct WritingGroup<'a> {
@@ -628,7 +673,7 @@ fn write_document(
 
     let mut out = Vec::new();
     out.extend_from_slice(b"<KeePassFile>");
-    out.extend_from_slice(quick_xml::se::to_string_with_root("Meta", &meta)?.as_bytes());
+    out.extend_from_slice(to_xml_string("Meta", &meta)?.as_bytes());
     out.extend_from_slice(b"<Root>");
 
     // The tree of groups, with a stack on the heap instead of one that has a frame for every
@@ -637,7 +682,7 @@ fn write_document(
     let mut next_group = Some(db.root());
     loop {
         if let Some(group) = next_group.take() {
-            let xml = quick_xml::se::to_string_with_root("Group", &Group::db_to_xml_header(&group))?;
+            let xml = to_xml_string("Group", &Group::db_to_xml_header(&group))?;
 
             // The fields of a group come before the groups and entries in it, except for the
             // previous parent group, which comes last.
@@ -669,7 +714,7 @@ fn write_document(
         } else if let Some(id) = current.entries.next() {
             if let Some(entry) = current.database.entry(id) {
                 let entry = Entry::db_to_xml(entry, inner_cipher)?;
-                out.extend_from_slice(quick_xml::se::to_string_with_root("Entry", &entry)?.as_bytes());
+                out.extend_from_slice(to_xml_string("Entry", &entry)?.as_bytes());
             }
         } else {
             out.extend_from_slice(current.end.as_bytes());
@@ -691,9 +736,7 @@ fn write_document(
                 })
                 .collect(),
         };
-        out.extend_from_slice(
-            quick_xml::se::to_string_with_root("DeletedObjects", &deleted_objects)?.as_bytes(),
-        );
+        out.extend_from_slice(to_xml_string("DeletedObjects", &deleted_objects)?.as_bytes());
     }
 
     out.extend_from_slice(b"</Root></KeePassFile>");
@@ -1947,5 +1990,49 @@ mod tests {
             Err(ParseXmlError::DecompressedTooLarge { .. })
         ));
         assert!(parse_with(&xml(binaries(3)), &OpenLimits::unlimited()).is_ok());
+    }
+
+    #[cfg(feature = "save_kdbx4")]
+    #[test]
+    fn invalid_xml_characters_are_stripped_and_the_rest_is_kept() {
+        use std::borrow::Cow;
+
+        let invalid: Vec<char> = (0u32..0x20)
+            .filter(|c| ![0x9, 0xA, 0xD].contains(c))
+            .filter_map(char::from_u32)
+            .chain(['\u{FFFE}', '\u{FFFF}'])
+            .collect();
+        for c in &invalid {
+            assert_eq!(
+                strip_invalid_xml_chars(&format!("a{c}b")),
+                "ab",
+                "U+{:04X}",
+                *c as u32
+            );
+        }
+        let all: String = invalid.iter().collect();
+        assert_eq!(strip_invalid_xml_chars(&all), "");
+        assert_eq!(
+            strip_invalid_xml_chars(&format!("<a x=\"{all}\">&amp;{all}</a>")),
+            "<a x=\"\">&amp;</a>"
+        );
+
+        // what XML 1.0 can hold is kept, and borrowed
+        let allowed =
+            "tab\there\nlf\rcr \u{85}\u{7F}\u{9F}\u{D7FF}\u{E000}\u{FFFD}\u{10000}\u{1F600}\u{10FFFF} ünï";
+        assert!(matches!(strip_invalid_xml_chars(allowed), Cow::Borrowed(s) if s == allowed));
+        assert!(matches!(strip_invalid_xml_chars(""), Cow::Borrowed("")));
+        assert!(matches!(strip_invalid_xml_chars("a\u{1}"), Cow::Owned(_)));
+    }
+
+    #[cfg(feature = "save_kdbx4")]
+    #[test]
+    fn a_serialized_part_of_the_document_has_no_invalid_xml_characters() {
+        let entry = Test("<\u{1}&\u{FFFF}>");
+
+        assert_eq!(
+            to_xml_string("Test", &entry).unwrap(),
+            "<Test>&lt;&amp;&gt;</Test>"
+        );
     }
 }

@@ -173,6 +173,31 @@ impl Group {
     pub fn icon(&self) -> Option<&Icon> {
         self.icon.as_ref()
     }
+
+    /// Get the number of the built-in icon this group has, whether or not it also has a custom
+    /// icon.
+    ///
+    /// A file stores a built-in icon number (`IconID`) for every group, also for one that has a
+    /// custom icon, where clients show it when the custom icon is not available. [Group::icon]
+    /// returns only the custom icon in that case; this returns the stored number:
+    ///
+    /// - for a group with a built-in icon, the number of that icon,
+    /// - for a group with a custom icon, the built-in number stored next to it (`None` if the
+    ///   file stored none),
+    /// - for a group without an icon, `None`.
+    ///
+    /// Setting a custom icon ([GroupMut::set_icon_custom], [GroupMut::set_icon_custom_new]) keeps
+    /// this number: the built-in icon the group had becomes the one stored next to the custom one,
+    /// and a group that already had a custom icon keeps the number it had. Removing the icon
+    /// ([GroupMut::set_icon_none]) or setting a built-in one ([GroupMut::set_icon_builtin])
+    /// replaces it.
+    pub fn builtin_icon(&self) -> Option<usize> {
+        match self.icon {
+            Some(Icon::BuiltIn(icon_id)) => Some(icon_id),
+            Some(Icon::Custom(_)) => self.fallback_icon_id,
+            None => None,
+        }
+    }
 }
 
 /// Immutable reference to a [Group]. Implements [Deref] to [&Group][Group].
@@ -495,15 +520,6 @@ impl GroupMut<'_> {
         self.fallback_icon_id = None;
     }
 
-    /// The built-in icon to fall back to once a custom icon replaces the current icon.
-    fn icon_fallback(&self) -> Option<usize> {
-        match self.icon {
-            Some(Icon::BuiltIn(icon_id)) => Some(icon_id),
-            Some(Icon::Custom(_)) => self.fallback_icon_id,
-            None => None,
-        }
-    }
-
     /// Set a built-in icon for this group by its ID, removing any existing icon.
     pub fn set_icon_builtin(&mut self, icon_id: usize) {
         self.set_icon_none();
@@ -511,18 +527,22 @@ impl GroupMut<'_> {
     }
 
     /// Set a custom icon for this group by its ID, removing any existing icon.
+    ///
+    /// The built-in icon number the group has ([Group::builtin_icon]) is kept: it is stored next to
+    /// the custom icon. If the database has no such custom icon, the group is left as it was.
     pub fn set_icon_custom(&mut self, custom_icon_id: CustomIconId) -> Result<(), CustomIconNotFoundError> {
-        let fallback = self.icon_fallback();
+        if !self.database.custom_icons.contains_key(&custom_icon_id) {
+            return Err(CustomIconNotFoundError(custom_icon_id));
+        }
+        let fallback = self.builtin_icon();
         self.set_icon_none();
 
         let id = self.id;
 
-        let mut custom_icon = self
-            .database
-            .custom_icon_mut(custom_icon_id)
-            .ok_or(CustomIconNotFoundError(custom_icon_id))?;
-
-        custom_icon.groups.insert(id);
+        // the icon exists (checked above), and letting go of the old icon does not remove it
+        if let Some(custom_icon) = self.database.custom_icons.get_mut(&custom_icon_id) {
+            custom_icon.groups.insert(id);
+        }
 
         self.icon = Some(Icon::Custom(custom_icon_id));
         self.fallback_icon_id = fallback;
@@ -532,8 +552,11 @@ impl GroupMut<'_> {
 
     /// Set a custom icon for this group by providing the raw data, removing any existing icon.
     /// Returns a mutable reference to the newly created custom icon.
+    ///
+    /// The built-in icon number the group has ([Group::builtin_icon]) is kept, as in
+    /// [GroupMut::set_icon_custom].
     pub fn set_icon_custom_new(&mut self, data: Vec<u8>) -> CustomIconMut<'_> {
-        let fallback = self.icon_fallback();
+        let fallback = self.builtin_icon();
         self.set_icon_none();
 
         let custom_icon_id = CustomIconId::new();
@@ -809,8 +832,59 @@ pub struct CannotDeleteRootError;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod group_tests {
-    use crate::db::fields;
+    use crate::db::{fields, Icon};
     use crate::Database;
+
+    #[test]
+    fn builtin_icon_is_the_number_stored_with_or_without_a_custom_icon() {
+        let mut db = Database::new();
+        let id = db.root_mut().add_group().id();
+        assert_eq!(db.group(id).unwrap().builtin_icon(), None);
+
+        db.group_mut(id).unwrap().set_icon_builtin(48);
+        assert_eq!(db.group(id).unwrap().builtin_icon(), Some(48));
+
+        // the number stays when a custom icon takes the place of the built-in one
+        let icon = db.group_mut(id).unwrap().set_icon_custom_new(vec![1, 2, 3]).id();
+        let group = db.group(id).unwrap();
+        assert_eq!(group.icon(), Some(&Icon::Custom(icon)));
+        assert_eq!(group.builtin_icon(), Some(48));
+
+        // and when another custom icon replaces that one
+        db.group_mut(id).unwrap().set_icon_custom_new(vec![4]);
+        assert_eq!(db.group(id).unwrap().builtin_icon(), Some(48));
+        db.group_mut(id).unwrap().set_icon_custom(icon).unwrap();
+        assert_eq!(db.group(id).unwrap().builtin_icon(), Some(48));
+
+        // a built-in icon, or none, replaces it
+        db.group_mut(id).unwrap().set_icon_builtin(2);
+        assert_eq!(db.group(id).unwrap().builtin_icon(), Some(2));
+        db.group_mut(id).unwrap().set_icon_custom_new(vec![6]);
+        db.group_mut(id).unwrap().set_icon_none();
+        assert_eq!(db.group(id).unwrap().builtin_icon(), None);
+    }
+
+    #[test]
+    fn a_missing_custom_icon_leaves_the_icon_of_the_group_alone() {
+        let mut db = Database::new();
+        let id = db.root_mut().add_group().id();
+        db.group_mut(id).unwrap().set_icon_builtin(48);
+        let missing = {
+            let mut other = Database::new();
+            let other_id = other.root_mut().add_group().id();
+            other
+                .group_mut(other_id)
+                .unwrap()
+                .set_icon_custom_new(vec![1])
+                .id()
+        };
+
+        assert!(db.group_mut(id).unwrap().set_icon_custom(missing).is_err());
+
+        let group = db.group(id).unwrap();
+        assert_eq!(group.icon(), Some(&Icon::BuiltIn(48)));
+        assert_eq!(group.builtin_icon(), Some(48));
+    }
 
     #[test]
     fn get() {

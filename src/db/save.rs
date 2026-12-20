@@ -1,8 +1,11 @@
+use std::{borrow::Cow, collections::HashSet, fmt};
+
 use thiserror::Error;
 
 use crate::{
     config::{DatabaseVersion, KdfConfig},
-    db::Database,
+    db::{Database, Entry, EntryId, GroupId},
+    format::xml_db::{is_xml10_char, strip_invalid_xml_chars},
     limits::{KdfLimit, KdfLimits, OpenLimits},
     DatabaseKey, CURRENT_TARGET_DATABASE_VERSION,
 };
@@ -60,6 +63,22 @@ impl Database {
     /// `Entry` and `Meta`, are ignored when a database is opened and so are not written (see
     /// [`OpenLimits`]).
     ///
+    /// # Characters XML cannot hold
+    ///
+    /// The document in the file is XML 1.0, which cannot hold U+0000 to U+0008, U+000B, U+000C,
+    /// U+000E to U+001F, U+FFFE and U+FFFF (KeePassXC refuses a file that has one). They are left
+    /// out of every text and name that is written, as KeePassXC does when it writes a file; the
+    /// text of protected values is not affected. This happens **only in the written bytes**: the
+    /// database in memory keeps the text it has, so it differs from the saved file until it is
+    /// reloaded from it. Merging the saved file into the database later can therefore report an
+    /// entry that holds such a character as changed on both sides.
+    ///
+    /// Two names of one entry (or of one version of its history) that are not the same, but are
+    /// once these characters are left out, would be written as a duplicate name and one of the
+    /// two would be lost: the field names, the attachment names and the custom data keys of
+    /// entries, of groups and of the metadata are checked for that, and the save is refused with
+    /// [`DatabaseSaveError::NameCollision`] before anything is written.
+    ///
     /// # Key derivation settings
     ///
     /// The key derivation in [`DatabaseConfig::kdf_config`](crate::config::DatabaseConfig) is used
@@ -87,6 +106,10 @@ impl Database {
     /// opened with): with a lower one, a database whose groups are nested more deeply is refused
     /// with [`DatabaseSaveError::GroupNestingTooDeep`] before anything is written. The limits on
     /// the key derivation and on decompression are not applied: see [`Database::save`].
+    ///
+    /// Characters that XML cannot hold are left out of the written bytes only, and names that
+    /// become equal without them are refused with [`DatabaseSaveError::NameCollision`]: see
+    /// [`Database::save`].
     pub fn save_with_limits(
         &self,
         destination: &mut dyn std::io::Write,
@@ -113,11 +136,143 @@ impl Database {
             });
         }
 
+        // Names that are the same once the characters XML cannot hold are left out would be
+        // written as one name, and one of them would be lost.
+        self.check_name_collisions()?;
+
         match self.config.version {
             DatabaseVersion::KDB(_) => Err(DatabaseSaveError::UnsupportedVersion(self.config.version.clone())),
             DatabaseVersion::KDB2(_) => Err(DatabaseSaveError::UnsupportedVersion(self.config.version.clone())),
             DatabaseVersion::KDB3(_) => Err(DatabaseSaveError::UnsupportedVersion(self.config.version.clone())),
             DatabaseVersion::KDB4(_) => dump_kdbx4(self, &key, destination),
+        }
+    }
+}
+
+impl Database {
+    /// Check that no two names of the same kind, in the same place, become equal once the
+    /// characters XML cannot hold are left out of them: the field names, attachment names and
+    /// custom data keys of every entry and of every version in its history, and the custom data
+    /// keys of every group and of the metadata.
+    ///
+    /// Only a map with a name that has such a character needs its names compared: without one,
+    /// the names are the same as they are written, and they differ as the keys of a map do.
+    pub(crate) fn check_name_collisions(&self) -> Result<(), DatabaseSaveError> {
+        fn check<'a>(
+            kind: NameKind,
+            location: impl FnOnce() -> NameLocation,
+            names: impl Iterator<Item = &'a String> + Clone,
+        ) -> Result<(), DatabaseSaveError> {
+            if names.clone().all(|name| name.chars().all(is_xml10_char)) {
+                return Ok(());
+            }
+
+            let mut seen: HashSet<Cow<'_, str>> = HashSet::new();
+            for name in names {
+                let stripped = strip_invalid_xml_chars(name);
+                if seen.contains(&stripped) {
+                    return Err(DatabaseSaveError::NameCollision {
+                        kind,
+                        location: location(),
+                        name: stripped.into_owned(),
+                    });
+                }
+                seen.insert(stripped);
+            }
+
+            Ok(())
+        }
+
+        fn check_entry(entry: &Entry, location: impl Fn() -> NameLocation) -> Result<(), DatabaseSaveError> {
+            check(NameKind::Field, &location, entry.fields.keys())?;
+            check(NameKind::Attachment, &location, entry.attachments.keys())?;
+            check(NameKind::CustomDataKey, &location, entry.custom_data.keys())
+        }
+
+        check(
+            NameKind::CustomDataKey,
+            || NameLocation::Meta,
+            self.meta.custom_data.keys(),
+        )?;
+
+        for (id, group) in &self.groups {
+            check(
+                NameKind::CustomDataKey,
+                || NameLocation::Group(*id),
+                group.custom_data.keys(),
+            )?;
+        }
+
+        for (id, entry) in &self.entries {
+            check_entry(entry, || NameLocation::Entry(*id))?;
+
+            if let Some(history) = &entry.history {
+                for (version, old) in history.entries.iter().enumerate() {
+                    check_entry(old, || NameLocation::EntryHistory { entry: *id, version })?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// What the names are that [`DatabaseSaveError::NameCollision`] reports
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NameKind {
+    /// The names of the fields of an entry
+    Field,
+
+    /// The names of the attachments of an entry
+    Attachment,
+
+    /// The keys of custom data
+    CustomDataKey,
+}
+
+impl fmt::Display for NameKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            NameKind::Field => "field",
+            NameKind::Attachment => "attachment",
+            NameKind::CustomDataKey => "custom data key",
+        })
+    }
+}
+
+/// Where the names are that [`DatabaseSaveError::NameCollision`] reports
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NameLocation {
+    /// The current version of an entry
+    Entry(EntryId),
+
+    /// A version in the history of an entry
+    EntryHistory {
+        /// The entry the history belongs to
+        entry: EntryId,
+
+        /// The position of the version in the history (0 is the oldest)
+        version: usize,
+    },
+
+    /// A group
+    Group(GroupId),
+
+    /// The metadata of the database
+    Meta,
+}
+
+impl fmt::Display for NameLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NameLocation::Entry(id) => write!(f, "entry {id}"),
+            NameLocation::EntryHistory { entry, version } => {
+                write!(f, "version {version} in the history of entry {entry}")
+            }
+            NameLocation::Group(id) => write!(f, "group {id}"),
+            NameLocation::Meta => f.write_str("the database metadata"),
         }
     }
 }
@@ -174,6 +329,26 @@ pub enum DatabaseSaveError {
         /// The limit that was exceeded, see
         /// [`OpenLimits::max_group_depth`](crate::limits::OpenLimits::max_group_depth)
         limit: usize,
+    },
+
+    /// Two names of the same kind in one place are not the same, but they are once the characters
+    /// that XML 1.0 cannot hold are left out of them (see [`Database::save`]). The file would hold
+    /// them as one name and one of the two would be lost. Nothing was written.
+    ///
+    /// Rename or remove one of them, or remove the characters from both.
+    #[error(
+        "Two {kind} names of {location} are the same once the characters XML 1.0 cannot hold are left out: {name:?}"
+    )]
+    NameCollision {
+        /// What the names are
+        kind: NameKind,
+
+        /// Where they are
+        location: NameLocation,
+
+        /// The name as it would be written, without the characters XML cannot hold (the name
+        /// itself, not a value)
+        name: String,
     },
 
     /// Attempted to save a database with an unsupported version.

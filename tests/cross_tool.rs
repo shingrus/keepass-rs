@@ -377,3 +377,200 @@ fn keepassxc_cli_sees_the_history_in_the_order_we_write_it() {
     assert_eq!(notes(&reread), ["n0", "n1", "n2", "n3"]);
     assert_eq!(reread.entry(id).unwrap().get(fields::NOTES), Some("n4"));
 }
+
+/// Every character XML 1.0 cannot hold.
+fn characters_xml_cannot_hold() -> Vec<char> {
+    let mut chars: Vec<char> = (0u32..0x20)
+        .filter(|c| ![0x9, 0xA, 0xD].contains(c))
+        .filter_map(char::from_u32)
+        .collect();
+    chars.extend(['\u{FFFE}', '\u{FFFF}']);
+    chars
+}
+
+/// A vault with `text` in the database name, a group name, and the title, notes, a tag and a custom
+/// field name of an entry, written to `path`, and what KeePassXC exports of it as XML.
+fn export_vault_with_text(path: &std::path::Path, text: &str) -> String {
+    use std::ffi::OsStr;
+
+    let mut db = Database::new();
+    db.config.kdf_config = common::fast_aes_kdf();
+    db.meta.database_name = Some(format!("db-{text}-end"));
+    db.root_mut()
+        .add_group()
+        .edit(|g| g.name = format!("group-{text}-end"))
+        .add_entry()
+        .edit(|e| {
+            e.set_unprotected(fields::TITLE, format!("title-{text}-end"));
+            e.set_unprotected(fields::NOTES, format!("notes-{text}-end"));
+            e.set_unprotected(format!("field-{text}-end"), "value");
+            e.tags.push(format!("tag-{text}-end"));
+        });
+    let key = DatabaseKey::new().with_password(common::DEMO_PASSWORD);
+    std::fs::write(path, common::save_to_vec(&db, key)).expect("write vault");
+
+    keepassxc_cli(&[
+        OsStr::new("export"),
+        OsStr::new("-q"),
+        OsStr::new("-f"),
+        OsStr::new("xml"),
+        path.as_os_str(),
+    ])
+}
+
+/// KeePassXC cannot open a document that holds a character XML 1.0 cannot ("XML error"), so the
+/// ones in the text of a database are left out, as KeePassXC leaves them out when it writes a file.
+///
+/// Needs `keepassxc-cli` (the test is ignored when it is not on the PATH; on macOS it is in
+/// `/Applications/KeePassXC.app/Contents/MacOS`).
+#[test_with::executable(keepassxc-cli)]
+fn keepassxc_cli_opens_a_vault_whose_text_had_characters_xml_cannot_hold() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // each one on its own, then all of them together between letters
+    let mut texts: Vec<String> = characters_xml_cannot_hold()
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+    texts.push(
+        characters_xml_cannot_hold()
+            .iter()
+            .flat_map(|c| ['a', *c, 'b'])
+            .collect(),
+    );
+    for (i, text) in texts.iter().enumerate() {
+        let xml = export_vault_with_text(&dir.path().join(format!("vault{i}.kdbx")), text);
+
+        // the export is indented: the elements are compared without it (none of the text has a
+        // line break)
+        let compact: String = xml.lines().map(str::trim).collect();
+        let kept: String = text
+            .chars()
+            .filter(|c| !characters_xml_cannot_hold().contains(c))
+            .collect();
+        for expected in [
+            format!("<DatabaseName>db-{kept}-end</DatabaseName>"),
+            format!("<Name>group-{kept}-end</Name>"),
+            format!("<Key>Title</Key><Value>title-{kept}-end</Value>"),
+            format!("<Key>Notes</Key><Value>notes-{kept}-end</Value>"),
+            format!("<Key>field-{kept}-end</Key><Value>value</Value>"),
+            format!("<Tags>tag-{kept}-end</Tags>"),
+        ] {
+            assert!(
+                compact.contains(&expected),
+                "no {:?} in the export of {:?}: {}",
+                expected,
+                text,
+                xml
+            );
+        }
+    }
+}
+
+/// What XML 1.0 can hold comes through to KeePassXC as it was written.
+#[test_with::executable(keepassxc-cli)]
+fn keepassxc_cli_reads_the_characters_xml_can_hold_as_they_are() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let text = "\t\n\r\u{85}\u{7F}\u{D7FF}\u{E000}\u{FFFD}\u{1F600}\u{10FFFF}";
+
+    let xml = export_vault_with_text(&dir.path().join("vault.kdbx"), text);
+
+    // the characters that are not whitespace (and so not changed by an XML parser) are all there
+    let title = xml.split("<Key>Title</Key>").nth(1).expect("a title");
+    let title = title.split("<Value>").nth(1).expect("a value");
+    let title = title.split("</Value>").next().unwrap();
+    for c in text.chars().filter(|c| !c.is_whitespace() && *c != '\u{7F}') {
+        assert!(title.contains(c), "U+{:04X} is not in {:?}", c as u32, title);
+    }
+}
+
+/// Bytes that are not UTF-8 (and would not survive being printed): all 256 values, in an order that
+/// depends on `seed`.
+fn binary_data(seed: u8) -> Vec<u8> {
+    (0..=255u8)
+        .map(|b| b.wrapping_mul(7).wrapping_add(seed))
+        .chain([0xFF, 0xFE, 0x00])
+        .collect()
+}
+
+/// Entries that share an attachment of the database, and copies merged by `deduplicate_attachments`,
+/// both read as the right file for each entry in KeePassXC.
+///
+/// The attachments are exported to a file, not to the standard output (which does not hold bytes
+/// that are not UTF-8 unchanged). The CLI has no way to address a version in the history of an
+/// entry (`show` and `attachment-export` read only the current one), so the history is not part of
+/// this test.
+#[test_with::executable(keepassxc-cli)]
+fn keepassxc_cli_exports_the_shared_attachments_of_each_entry() {
+    use keepass::db::Value;
+    use std::ffi::OsStr;
+
+    let mut db = Database::new();
+    db.config.kdf_config = common::fast_aes_kdf();
+    let titled = |db: &mut Database, title: &str| {
+        db.root_mut()
+            .add_entry()
+            .edit(|e| e.set_unprotected(fields::TITLE, title))
+            .id()
+    };
+    let (first, second, third, fourth) = (
+        titled(&mut db, "first"),
+        titled(&mut db, "second"),
+        titled(&mut db, "third"),
+        titled(&mut db, "fourth"),
+    );
+    let shared = db
+        .entry_mut(first)
+        .unwrap()
+        .add_attachment("a.bin", Value::unprotected(binary_data(1)))
+        .id();
+    db.entry_mut(second)
+        .unwrap()
+        .add_attachment_shared("b.bin", shared)
+        .unwrap();
+    // two copies of one file, and a file of its own
+    for entry in [third, fourth] {
+        db.entry_mut(entry)
+            .unwrap()
+            .add_attachment("c.bin", Value::protected(binary_data(2)));
+    }
+    db.entry_mut(fourth)
+        .unwrap()
+        .add_attachment("d.bin", Value::unprotected(binary_data(3)));
+    assert_eq!(db.deduplicate_attachments(), 1);
+    assert_eq!(db.num_attachments(), 3);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shared.kdbx");
+    std::fs::write(
+        &path,
+        common::save_to_vec(&db, DatabaseKey::new().with_password(common::DEMO_PASSWORD)),
+    )
+    .expect("write vault");
+
+    for (i, (entry, name, content)) in [
+        ("first", "a.bin", binary_data(1)),
+        ("second", "b.bin", binary_data(1)),
+        ("third", "c.bin", binary_data(2)),
+        ("fourth", "c.bin", binary_data(2)),
+        ("fourth", "d.bin", binary_data(3)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let exported = dir.path().join(format!("export{i}"));
+        keepassxc_cli(&[
+            OsStr::new("attachment-export"),
+            OsStr::new("-q"),
+            path.as_os_str(),
+            OsStr::new(&format!("/{entry}")),
+            OsStr::new(name),
+            exported.as_os_str(),
+        ]);
+        assert_eq!(
+            std::fs::read(&exported).expect("exported file"),
+            *content,
+            "{entry}/{name}"
+        );
+    }
+}

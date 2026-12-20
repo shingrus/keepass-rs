@@ -10,9 +10,12 @@ pub(crate) mod meta;
 pub(crate) mod times;
 pub(crate) mod value;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    hash::{Hash, Hasher},
+};
 
-pub use attachment::{Attachment, AttachmentId, AttachmentMut, AttachmentRef};
+pub use attachment::{Attachment, AttachmentId, AttachmentMut, AttachmentNotFoundError, AttachmentRef};
 pub use autotype::{AutoType, AutoTypeAssociation, DataTransferObfuscation};
 pub use color::{Color, ParseColorError};
 pub use custom_data::{CustomDataItem, CustomDataValue};
@@ -558,6 +561,99 @@ impl Database {
         self.attachments
             .retain(|_, attachment| !attachment.entries.is_empty());
         before - self.attachments.len()
+    }
+
+    /// Find an attachment of the database that has exactly this content: the same bytes and the
+    /// same protection (see [Value::is_protected]).
+    ///
+    /// Use it before adding an attachment, to share an item that is in the database already
+    /// ([EntryMut::add_attachment_shared]) instead of storing the data again. When several items
+    /// have this content (a database may have been written with copies), the one with the lowest
+    /// ID is returned.
+    pub fn find_attachment(&self, data: &[u8], protected: bool) -> Option<AttachmentId> {
+        self.attachments
+            .values()
+            .filter(|attachment| {
+                attachment.data.is_protected() == protected && attachment.data.get().as_slice() == data
+            })
+            .map(|attachment| attachment.id)
+            .min_by_key(|id| id.id())
+    }
+
+    /// Merge the attachments of the database that have identical content (the same bytes and the
+    /// same protection) into one: every entry, and every version in an entry's history, that used
+    /// one of the copies is pointed at the one that is kept (the one with the lowest ID), and the
+    /// other copies are removed. Returns how many attachments were removed.
+    ///
+    /// Saving writes every attachment of the database once, also when another one has the same
+    /// content, as the file stores exactly what the database holds. Call this before saving to
+    /// make the file smaller after attachments were added more than once (for example by
+    /// [EntryMut::add_attachment] on copies of an entry). Opening a file written by another client
+    /// that stored copies leaves them alone; this merges them too.
+    ///
+    /// The IDs of the attachments that are kept do not change; the IDs of the ones that are
+    /// removed are no longer valid. The data of attachments that were separate is shared from
+    /// here on: changing it through one [AttachmentMut] changes it for all of its users. The
+    /// protection flag is never merged: the same bytes, protected and not, stay two attachments.
+    pub fn deduplicate_attachments(&mut self) -> usize {
+        // the first attachment of each content, by (protected, length, hash of the bytes); the
+        // bytes are compared as well, to be sure
+        let mut ids: Vec<AttachmentId> = self.attachments.keys().copied().collect();
+        ids.sort_by_key(|id| id.id());
+
+        let mut kept: HashMap<(bool, usize, u64), Vec<AttachmentId>> = HashMap::new();
+        let mut duplicates: HashMap<AttachmentId, AttachmentId> = HashMap::new();
+        for id in ids {
+            let Some(attachment) = self.attachments.get(&id) else {
+                continue;
+            };
+            let content = attachment.data.get();
+            let mut hasher = DefaultHasher::new();
+            content.hash(&mut hasher);
+            let candidates = kept
+                .entry((attachment.data.is_protected(), content.len(), hasher.finish()))
+                .or_default();
+
+            let same = candidates.iter().copied().find(|candidate| {
+                self.attachments
+                    .get(candidate)
+                    .is_some_and(|other| other.data.get() == content)
+            });
+            match same {
+                Some(keeper) => {
+                    duplicates.insert(id, keeper);
+                }
+                None => candidates.push(id),
+            }
+        }
+
+        if duplicates.is_empty() {
+            return 0;
+        }
+
+        // the users of a removed copy use the one that is kept
+        let repoint = |version: &mut Entry| {
+            for id in version.attachments.values_mut() {
+                if let Some(keeper) = duplicates.get(id) {
+                    *id = *keeper;
+                }
+            }
+        };
+        for entry in self.entries.values_mut() {
+            repoint(entry);
+            if let Some(history) = entry.history.as_mut() {
+                history.entries.iter_mut().for_each(repoint);
+            }
+        }
+        for (duplicate, keeper) in &duplicates {
+            if let Some(removed) = self.attachments.remove(duplicate) {
+                if let Some(attachment) = self.attachments.get_mut(keeper) {
+                    attachment.entries.extend(removed.entries);
+                }
+            }
+        }
+
+        duplicates.len()
     }
 
     /// Get the number of attachments in the database
