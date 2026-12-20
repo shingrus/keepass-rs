@@ -4,13 +4,28 @@ use crate::{config::DatabaseVersion, db::Database, DatabaseKey, CURRENT_TARGET_D
 
 impl Database {
     /// Upgrades the database to the current format version supported for saving.
+    ///
+    /// KDBX 4.0 and KDBX 3.x databases can be upgraded. The upgrade is one-way: the database is
+    /// written as KDBX 4.1 from then on.
+    ///
+    /// For a KDBX 3.x database everything it holds is kept, and what KDBX 4 stores differently is
+    /// converted when the database is saved: attachments move from the XML document to the inner
+    /// header, timestamps are written in the binary encoding, and the header hash in the XML
+    /// document gives way to the header authentication of KDBX 4. Outer cipher, compression and
+    /// key derivation settings stay as they are, so a database that used AES-KDF keeps it; set
+    /// [`DatabaseConfig::kdf_config`](crate::config::DatabaseConfig) to move it to Argon2. The
+    /// cipher for protected values becomes ChaCha20, as KeePass does on the same upgrade.
     pub fn upgrade(&mut self) -> Result<(), DatabaseUpgradeError> {
         let can_upgrade = match (&self.config.version, &CURRENT_TARGET_DATABASE_VERSION) {
             (DatabaseVersion::KDB4(current), DatabaseVersion::KDB4(target)) => current < target,
+            (DatabaseVersion::KDB3(_), DatabaseVersion::KDB4(_)) => true,
             _ => false,
         };
 
         if can_upgrade {
+            if matches!(self.config.version, DatabaseVersion::KDB3(_)) {
+                self.config.inner_cipher_config = crate::config::InnerCipherConfig::ChaCha20;
+            }
             self.config.version = CURRENT_TARGET_DATABASE_VERSION;
             return Ok(());
         }
@@ -140,14 +155,44 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_does_not_convert_older_major_versions() {
+    fn kdbx3_database_can_be_upgraded_and_saved() {
         let mut db = Database::new();
         db.config.version = DatabaseVersion::KDB3(1);
+        db.config.inner_cipher_config = crate::config::InnerCipherConfig::Salsa20;
+        db.config.kdf_config = crate::config::KdfConfig::Aes { rounds: 100 };
+        let key = DatabaseKey::new().with_password("test");
+        let mut output = Vec::new();
+
+        assert!(matches!(
+            db.save(&mut Vec::new(), key.clone()),
+            Err(DatabaseSaveError::UnsupportedVersion(DatabaseVersion::KDB3(1)))
+        ));
+
+        db.upgrade().unwrap();
+        db.save(&mut output, key.clone()).unwrap();
+
+        let reopened = Database::open(&mut output.as_slice(), key).unwrap();
+        assert_eq!(reopened.config.version, CURRENT_TARGET_DATABASE_VERSION);
+        assert_eq!(
+            reopened.config.inner_cipher_config,
+            crate::config::InnerCipherConfig::ChaCha20
+        );
+        assert_eq!(
+            reopened.config.kdf_config,
+            crate::config::KdfConfig::Aes { rounds: 100 }
+        );
+        assert_eq!(db, reopened);
+    }
+
+    #[test]
+    fn upgrade_does_not_convert_kdb_databases() {
+        let mut db = Database::new();
+        db.config.version = DatabaseVersion::KDB(3);
 
         let error = db.upgrade().unwrap_err();
 
-        assert_eq!(error.from_version, DatabaseVersion::KDB3(1));
+        assert_eq!(error.from_version, DatabaseVersion::KDB(3));
         assert_eq!(error.to_version, CURRENT_TARGET_DATABASE_VERSION);
-        assert_eq!(db.config.version, DatabaseVersion::KDB3(1));
+        assert_eq!(db.config.version, DatabaseVersion::KDB(3));
     }
 }
