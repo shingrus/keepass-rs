@@ -51,6 +51,13 @@ fn main() -> Result<()> {
         entry.history = None;
     });
 
+    // dropping the histories directly leaves the attachments and the custom icons that only they
+    // used, and the references to history versions that are gone: put them right
+    let removed = db.remove_unused_attachments();
+    if removed != 0 {
+        println!("Removing {} attachments that only the history used", removed);
+    }
+
     db.save(&mut File::options().write(true).open(&args.in_kdbx)?, key)?;
 
     Ok(())

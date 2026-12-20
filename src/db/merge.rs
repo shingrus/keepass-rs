@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     db::{
-        Attachment, AttachmentId, CustomIconId, Entry, EntryId, Group, GroupId, GroupRef, History,
+        Attachment, AttachmentId, CustomIcon, CustomIconId, Entry, EntryId, Group, GroupId, GroupRef, History,
         MoveGroupError, Times,
     },
     Database,
@@ -109,6 +109,11 @@ impl Database {
         merge_groups(self, other, &mut log)?;
         merge_meta(self, other, &mut log);
         merge_deleted_objects(self, other, &mut log);
+
+        // custom icons copied from `other` come with its back-references, which hold positions
+        // in its histories: rebuild them for this database, whatever the merge did to the
+        // entries, their histories and the groups
+        self.rebuild_icon_refs();
 
         Ok(log)
     }
@@ -591,6 +596,7 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
 
         // what the entry refers to before the merge, to let go of what it no longer uses
         let mut attachment_ids = dest_db.entry_attachment_ids(id);
+        let mut icon_ids = dest_db.entry_icon_ids(id);
 
         #[allow(clippy::unwrap_used)] // id is guaranteed to exist in both dest and source
         let mut dest_entry = dest_db.entry_mut(id).unwrap();
@@ -648,6 +654,8 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
 
         if dest_last_modification == source_last_modification {
             if !have_entry_contents_diverged(&dest_entry, &source_entry) {
+                // the same version on both sides: nothing to merge. The destination's history is
+                // left exactly as it is (and the source's is not brought over).
                 continue;
             }
             // Both sides changed the entry within the same second (timestamps have no finer
@@ -719,6 +727,9 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
 
         attachment_ids.extend(dest_db.entry_attachment_ids(id));
         dest_db.sync_attachment_refs(id, attachment_ids);
+        // the history was rebuilt, so the versions that custom icons refer to may have moved
+        icon_ids.extend(dest_db.entry_icon_ids(id));
+        dest_db.sync_icon_refs(id, icon_ids);
     }
 
     attachments.drop_unused(dest_db);
@@ -726,14 +737,13 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
     Ok(())
 }
 
-/// Insert `entry` into `history` in modification-time order unless an entry with the same
-/// modification time and contents is already present (ignoring location, since a move keeps
-/// the same timestamp and contents). Returns `true` if the entry was added.
+/// Insert `entry` into `history` in modification-time order unless the history already has this
+/// very version (see [are_versions_identical]). Returns `true` if the entry was added.
 fn insert_into_history(history: &mut History, entry: &Entry, log: &mut MergeLog) -> Result<bool, MergeError> {
-    let already_present = history.entries.iter().any(|existing| {
-        existing.times.last_modification == entry.times.last_modification
-            && !have_entry_contents_diverged(existing, entry)
-    });
+    let already_present = history
+        .entries
+        .iter()
+        .any(|existing| are_versions_identical(existing, entry));
     if already_present {
         return Ok(false);
     }
@@ -752,89 +762,93 @@ fn insert_into_history(history: &mut History, entry: &Entry, log: &mut MergeLog)
     Ok(history.entries.len() > len_before)
 }
 
-/// Merge two histories together, returning the merged history.
+/// Merge two histories together, returning the merged history: oldest first, ordered by last
+/// modification time, with each version once.
+///
+/// Neither history has to be in order to begin with. A version without a modification time is
+/// taken as the oldest possible (it gets the epoch as its time, with a warning). Two versions are the same, and the
+/// second one is dropped, only when they are identical in everything a file stores for a version
+/// except the last access time and the usage count (see [are_versions_identical]): the same
+/// modification time and contents, and also the same creation, expiry and location change
+/// times and expiry flag. That holds for two versions of one history as well as for versions of
+/// the two histories: a version is never dropped for being like another that differs in one of
+/// those. Versions that have the same modification time but are not identical are all kept, the
+/// destination's first, with a warning when they come from different histories and differ in
+/// their contents.
 fn merge_history(dest: &History, source: &History, log: &mut MergeLog) -> Result<History, MergeError> {
-    let mut entries: Vec<Entry> = Vec::new();
+    // (the version, whether it comes from the source history)
+    let mut all: Vec<(Entry, bool)> = Vec::with_capacity(dest.entries.len() + source.entries.len());
 
-    let mut entries_dest: Vec<Entry> = dest.entries.to_vec();
-    let mut entries_source: Vec<Entry> = source.entries.to_vec();
-
-    for e in entries_dest.iter_mut() {
-        if e.times.last_modification.is_none() {
-            log.warnings.push(format!(
-                "Destination history entry {} did not have a last modification timestamp",
-                e.id()
-            ));
-            e.times.last_modification = Some(Times::epoch());
+    for (entries, from_source, which) in [
+        (&dest.entries, false, "Destination"),
+        (&source.entries, true, "Source"),
+    ] {
+        for version in entries {
+            let mut version = version.clone();
+            if version.times.last_modification.is_none() {
+                log.warnings.push(format!(
+                    "{} history entry {} did not have a last modification timestamp",
+                    which,
+                    version.id()
+                ));
+                version.times.last_modification = Some(Times::epoch());
+            }
+            all.push((version, from_source));
         }
     }
 
-    for e in entries_source.iter_mut() {
-        if e.times.last_modification.is_none() {
+    // a stable sort: for the same time, the order of the histories (and in them) stays
+    all.sort_by_key(|(version, _)| version.times.last_modification);
+
+    let mut entries: Vec<Entry> = Vec::with_capacity(all.len());
+    let mut from_source_flags: Vec<bool> = Vec::with_capacity(all.len());
+    for (version, from_source) in all {
+        // the versions kept so far that have the same time are the last ones
+        let mut duplicate = false;
+        let mut warn = false;
+        for (kept, kept_from_source) in entries.iter().zip(&from_source_flags).rev() {
+            if kept.times.last_modification != version.times.last_modification {
+                break;
+            }
+            if are_versions_identical(kept, &version) {
+                duplicate = true;
+                break;
+            }
+            if have_entry_contents_diverged(kept, &version) {
+                warn |= *kept_from_source != from_source;
+            }
+        }
+        if duplicate {
+            continue;
+        }
+        if warn {
             log.warnings.push(format!(
-                "Source history entry {} did not have a last modification timestamp",
-                e.id()
+                "History entries for {} have the same modification timestamp {} but have diverged.",
+                version.id(),
+                version
+                    .times
+                    .last_modification
+                    .map_or_else(|| "(none)".to_string(), |t| t.to_string()),
             ));
-            e.times.last_modification = Some(Times::epoch());
         }
-    }
-
-    entries_dest.sort_by_key(|e| e.times.last_modification);
-    entries_source.sort_by_key(|e| e.times.last_modification);
-
-    // perform a merge of both histories, which are sorted by last modification time.
-    //
-    // this code has a lot of unwraps but they are all checked - entry lists are checked for
-    // emptiness, and times are made not-none before sorting, so the unwraps should never panic.
-    #[allow(clippy::unwrap_used)]
-    loop {
-        match (entries_dest.is_empty(), entries_source.is_empty()) {
-            (false, false) => {
-                // Both histories have entries left to process.
-                let dest_entry = entries_dest.last().unwrap();
-                let source_entry = entries_source.last().unwrap();
-
-                let dest_time = dest_entry.times.last_modification.unwrap();
-
-                let source_time = source_entry.times.last_modification.unwrap();
-
-                if dest_time > source_time {
-                    entries.push(entries_dest.pop().unwrap());
-                } else if source_time > dest_time {
-                    entries.push(entries_source.pop().unwrap());
-                } else if have_entries_diverged(dest_entry, source_entry) {
-                    log.warnings.push(format!(
-                        "History entries for {} have the same modification timestamp {} but have diverged.",
-                        dest_entry.id(),
-                        source_time,
-                    ));
-
-                    // Both entries have the same timestamp but are different.
-                    entries.push(entries_dest.pop().unwrap());
-                    entries.push(entries_source.pop().unwrap());
-                } else {
-                    // The entries are the same, so we can just take one of them.
-                    entries.push(entries_dest.pop().unwrap());
-                    entries_source.pop();
-                }
-            }
-
-            (true, false) => {
-                // Only the source history has entries left to process - just take them all.
-                entries.push(entries_source.pop().unwrap());
-            }
-            (false, true) => {
-                // Only the destination history has entries left to process - just take them all.
-                entries.push(entries_dest.pop().unwrap());
-            }
-            (true, true) => break,
-        }
+        entries.push(version);
+        from_source_flags.push(from_source);
     }
 
     Ok(History { entries })
 }
 
-/// Merge custom icons, returning the merged history
+/// A copy of a custom icon without its back-references: those are positions in the entries and
+/// groups of the database it comes from, and `Database::merge` rebuilds them for the destination.
+fn icon_without_refs(icon: &CustomIcon) -> CustomIcon {
+    let mut icon = icon.clone();
+    icon.entries.clear();
+    icon.groups.clear();
+    icon
+}
+
+/// Merge custom icons: add the ones the destination does not have, remove the ones the source
+/// deleted and update the older ones
 fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) -> Result<(), MergeError> {
     let dest_icons = dest_db.custom_icons.keys().cloned().collect::<HashSet<_>>();
     let source_icons = source_db.custom_icons.keys().cloned().collect::<HashSet<_>>();
@@ -866,7 +880,7 @@ fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog)
             }
         }
 
-        dest_db.custom_icons.insert(id, source_icon.clone());
+        dest_db.custom_icons.insert(id, icon_without_refs(source_icon));
 
         log.events.push(MergeEvent {
             target: MergeEventTarget::Icon(id),
@@ -924,7 +938,7 @@ fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog)
         });
 
         if dest_last_modification == source_last_modification {
-            if dest_icon != source_icon {
+            if icon_without_refs(dest_icon) != icon_without_refs(source_icon) {
                 log.warnings.push(format!(
                     "Custom icons with UUID {} have the same modification time but have diverged.",
                     id,
@@ -939,7 +953,7 @@ fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog)
         }
 
         // The source icon is more recent than the destination icon. Update dest with source.
-        dest_db.custom_icons.insert(id, source_icon.clone());
+        dest_db.custom_icons.insert(id, icon_without_refs(source_icon));
 
         log.events.push(MergeEvent {
             target: MergeEventTarget::Icon(id),
@@ -1165,13 +1179,34 @@ fn have_entry_contents_diverged(a: &Entry, b: &Entry) -> bool {
     have_entries_diverged(a, &b)
 }
 
+/// Whether two history versions are the same version: they have the same last modification
+/// time and are equal in everything a file stores for a version except the last access time and
+/// the usage count (which change when an entry is only looked at). That is the contents, as
+/// [have_entry_contents_diverged] compares them, and also the creation time, the expiry time, the
+/// expires flag and the time of the last location change.
+///
+/// The location itself (the group) is not compared: a move keeps the time and the contents.
+fn are_versions_identical(a: &Entry, b: &Entry) -> bool {
+    a.times.last_modification == b.times.last_modification
+        && a.times.creation == b.times.creation
+        && a.times.expiry == b.times.expiry
+        && a.times.expires == b.times.expires
+        && a.times.location_changed == b.times.location_changed
+        && !have_entry_contents_diverged(a, b)
+}
+
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod merge_tests {
     use uuid::uuid;
 
-    use super::{MergeEventTarget, MergeEventType, MergeLog, MetaField};
-    use crate::db::{fields, CustomDataItem, CustomDataValue, EntryId, GroupId, History, Times};
+    use std::collections::HashSet;
+
+    use super::{have_entry_contents_diverged, MergeEventTarget, MergeEventType, MergeLog, MetaField};
+    use crate::db::{
+        fields, CustomDataItem, CustomDataValue, CustomIcon, CustomIconId, Entry, EntryId, GroupId, History,
+        Icon, Times,
+    };
     use crate::Database;
 
     const ROOT_GROUP_ID: GroupId = GroupId::from_uuid(uuid!("00000000-0000-0000-0000-000000000001"));
@@ -1232,23 +1267,18 @@ mod merge_tests {
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
 
+    /// A history is ordered oldest first: the modification times never decrease.
     fn assert_history_ordered(history: &History) {
-        let mut last_modification_time: Option<&chrono::NaiveDateTime> = None;
-        for entry in &history.entries {
-            if last_modification_time.is_none() {
-                last_modification_time = entry.times.last_modification.as_ref();
-            }
-
-            if let Some(entry_modification_time) = entry.times.last_modification.as_ref() {
-                if last_modification_time.unwrap() < entry_modification_time {
-                    panic!(
-                        "History entries are not ordered by last modification time: {:?} came after {:?}",
-                        last_modification_time, entry_modification_time
-                    );
-                }
-                last_modification_time = Some(entry_modification_time);
-            }
-        }
+        let times: Vec<_> = history
+            .entries
+            .iter()
+            .map(|e| e.times.last_modification)
+            .collect();
+        assert!(
+            times.windows(2).all(|pair| pair[0] <= pair[1]),
+            "History entries are not ordered oldest first by last modification time: {:?}",
+            times
+        );
     }
 
     /// Test that merging a database with itself results in no changes.
@@ -2050,7 +2080,8 @@ mod merge_tests {
         // content from destination_db since it was modified later
         let merge_result = destination_db.merge(&source_db).unwrap();
         assert_eq!(merge_result.warnings.len(), 0);
-        assert_eq!(merge_result.events.len(), 1);
+        // the move, and the source's version filed in the history (see below)
+        assert_eq!(merge_result.events.len(), 2);
 
         let entry_count_after = destination_db.entries.len();
         let group_count_after = destination_db.groups.len();
@@ -2067,12 +2098,41 @@ mod merge_tests {
         assert_eq!(entry.get(fields::TITLE), Some("entry2_modified_in_destination"));
         assert_eq!(entry.times.last_modification, Some(entry_modified_timestamp));
 
-        // and the source's edit is in the history
+        // and the source's edit is in the history, after the original version: twice, as it
+        // was in the source's history before the move, and then as the entry that was moved. A
+        // version is the same as another only when it has the same time of the last location
+        // change too (a file stores it for each version)
         let history = entry.history.clone().unwrap();
         assert_history_ordered(&history);
+        assert_eq!(history.entries.len(), 3);
+        assert_eq!(history.entries[0].get(fields::TITLE), Some("entry2"));
         assert_eq!(
-            history.entries[0].get(fields::TITLE),
+            history.entries[1].get(fields::TITLE),
             Some("entry2_modified_in_source")
+        );
+        assert_eq!(
+            history.entries[2].get(fields::TITLE),
+            Some("entry2_modified_in_source")
+        );
+        assert!(history.entries[1].times.location_changed < Some(location_changed_timestamp));
+        assert_eq!(
+            history.entries[2].times.location_changed,
+            Some(location_changed_timestamp)
+        );
+
+        // merging again changes nothing
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.events.len(), 0);
+        assert_eq!(
+            destination_db
+                .entry(ENTRY2_ID)
+                .unwrap()
+                .history
+                .as_ref()
+                .unwrap()
+                .entries
+                .len(),
+            3
         );
     }
 
@@ -2378,11 +2438,11 @@ mod merge_tests {
         let merged_history = entry.history.clone().unwrap();
         assert_history_ordered(&merged_history);
         assert_eq!(merged_history.entries.len(), 2);
+        assert_eq!(merged_history.entries[0].get(fields::TITLE), Some("entry1"));
         assert_eq!(
-            merged_history.entries[0].get(fields::TITLE),
+            merged_history.entries[1].get(fields::TITLE),
             Some("entry1_updated_from_destination")
         );
-        assert_eq!(merged_history.entries[1].get(fields::TITLE), Some("entry1"));
 
         // Merging again should not result in any additional change.
         let merge_result = destination_db.merge(&destination_db.clone()).unwrap();
@@ -2423,11 +2483,11 @@ mod merge_tests {
         let merged_history = entry.history.clone().unwrap();
         assert_history_ordered(&merged_history);
         assert_eq!(merged_history.entries.len(), 2);
+        assert_eq!(merged_history.entries[0].get(fields::TITLE), Some("entry1"));
         assert_eq!(
-            merged_history.entries[0].get(fields::TITLE),
+            merged_history.entries[1].get(fields::TITLE),
             Some("entry1_updated_from_source")
         );
-        assert_eq!(merged_history.entries[1].get(fields::TITLE), Some("entry1"));
 
         // Merging the same source again should not result in any additional change.
         let merge_result = destination_db.merge(&source_db).unwrap();
@@ -3214,6 +3274,994 @@ mod merge_tests {
         let history = entry.history.clone().unwrap();
         assert_history_ordered(&history);
         let titles: Vec<_> = history.entries.iter().map(|e| e.get(fields::TITLE)).collect();
-        assert_eq!(titles, [Some("first change"), Some("entry1")]);
+        assert_eq!(titles, [Some("entry1"), Some("first change")]);
+    }
+
+    // ---- History order and merging histories: oldest first, in order, without duplicates ----
+
+    /// A version of ENTRY1 with the given title and modification time.
+    fn version(db: &Database, title: &str, secs: Option<i64>) -> Entry {
+        let mut version = db.entries.get(&ENTRY1_ID).unwrap().clone();
+        version
+            .fields
+            .insert(fields::TITLE.to_string(), crate::db::Value::unprotected(title));
+        version.times.last_modification = secs.map(at);
+        version.history = None;
+        version
+    }
+
+    /// Give ENTRY1 the current title and time, and the versions (title, time) as its history, in
+    /// the order given.
+    fn set_entry1(db: &mut Database, title: &str, secs: i64, versions: &[(&str, i64)]) {
+        let versions: Vec<Entry> = versions.iter().map(|&(t, s)| version(db, t, Some(s))).collect();
+        let current = version(db, title, Some(secs));
+        let entry = db.entries.get_mut(&ENTRY1_ID).unwrap();
+        entry.fields = current.fields;
+        entry.times.last_modification = Some(at(secs));
+        entry.history = Some(History { entries: versions });
+        let attachment_ids = db.entry_attachment_ids(ENTRY1_ID);
+        db.sync_attachment_refs(ENTRY1_ID, attachment_ids);
+    }
+
+    fn titles(db: &Database) -> Vec<String> {
+        let history = db.entries.get(&ENTRY1_ID).unwrap().history.clone().unwrap();
+        history
+            .entries
+            .iter()
+            .map(|e| e.get(fields::TITLE).unwrap().to_string())
+            .collect()
+    }
+
+    /// Histories that have no versions in common are interleaved by time, oldest first, and the
+    /// version the merge replaces comes after the ones it is newer than.
+    #[test]
+    fn test_merge_history_interleaves_disjoint_histories() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        set_entry1(&mut destination_db, "dest", 100, &[("v10", 10), ("v30", 30)]);
+        set_entry1(&mut source_db, "src", 200, &[("v20", 20), ("v40", 40)]);
+
+        let log = destination_db.merge(&source_db).unwrap();
+        assert_eq!(log.warnings.len(), 0);
+        assert_eq!(
+            destination_db.entry(ENTRY1_ID).unwrap().get(fields::TITLE),
+            Some("src")
+        );
+        assert_eq!(titles(&destination_db), ["v10", "v20", "v30", "v40", "dest"]);
+
+        // merging again changes nothing
+        let log = destination_db.merge(&source_db).unwrap();
+        assert_eq!(log.events.len(), 0);
+        assert_eq!(titles(&destination_db), ["v10", "v20", "v30", "v40", "dest"]);
+
+        // the other way round: the destination is newer, and the source's version is filed
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        set_entry1(&mut destination_db, "dest", 300, &[("v10", 10), ("v30", 30)]);
+        set_entry1(&mut source_db, "src", 200, &[("v20", 20), ("v40", 40)]);
+        destination_db.merge(&source_db).unwrap();
+        assert_eq!(titles(&destination_db), ["v10", "v20", "v30", "v40", "src"]);
+    }
+
+    /// A version both histories have is in the merged history once, and so is one that is twice
+    /// in a history.
+    #[test]
+    fn test_merge_history_does_not_duplicate_identical_versions() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        set_entry1(
+            &mut destination_db,
+            "dest",
+            100,
+            &[("v10", 10), ("v20", 20), ("v10", 10)],
+        );
+        set_entry1(&mut source_db, "src", 200, &[("v10", 10), ("v20", 20)]);
+
+        destination_db.merge(&source_db).unwrap();
+        assert_eq!(titles(&destination_db), ["v10", "v20", "dest"]);
+
+        // the same time with other contents is another version: both are kept, with a warning
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        set_entry1(&mut destination_db, "dest", 100, &[("v10", 10), ("v20", 20)]);
+        set_entry1(&mut source_db, "src", 200, &[("v10", 10), ("other v20", 20)]);
+        let log = destination_db.merge(&source_db).unwrap();
+        assert_eq!(log.warnings.len(), 1, "{:?}", log.warnings);
+        assert_eq!(titles(&destination_db), ["v10", "v20", "other v20", "dest"]);
+    }
+
+    /// Histories that are not in order (as other clients, or older versions of this library,
+    /// may write them) come out in order.
+    #[test]
+    fn test_merge_history_orders_histories_that_are_out_of_order() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        // newest first, as this library used to write it, and shuffled
+        set_entry1(
+            &mut destination_db,
+            "dest",
+            100,
+            &[("v30", 30), ("v20", 20), ("v10", 10)],
+        );
+        set_entry1(&mut source_db, "src", 200, &[("v25", 25), ("v5", 5), ("v15", 15)]);
+
+        destination_db.merge(&source_db).unwrap();
+        let history = destination_db.entry(ENTRY1_ID).unwrap().history.clone().unwrap();
+        assert_history_ordered(&history);
+        assert_eq!(
+            titles(&destination_db),
+            ["v5", "v10", "v15", "v20", "v25", "v30", "dest"]
+        );
+    }
+
+    /// A history version newer than its entry (a clock that went back, a file written by hand)
+    /// is a version like another: it takes its place in the order, and nothing panics.
+    #[test]
+    fn test_merge_history_with_a_version_newer_than_the_entry() {
+        // in the destination, which is replaced by the source
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        set_entry1(&mut destination_db, "dest", 100, &[("v50", 50), ("future", 500)]);
+        set_entry1(&mut source_db, "src", 200, &[]);
+        destination_db.merge(&source_db).unwrap();
+        assert_eq!(titles(&destination_db), ["v50", "dest", "future"]);
+
+        // in the source, which is the older one
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        set_entry1(&mut destination_db, "dest", 300, &[("v50", 50)]);
+        set_entry1(&mut source_db, "src", 200, &[("future", 900), ("v60", 60)]);
+        destination_db.merge(&source_db).unwrap();
+        assert_eq!(titles(&destination_db), ["v50", "v60", "src", "future"]);
+
+        // and when the entry is the same on both sides, it is left as it is: the source's old
+        // versions are not brought over, and the history of the destination is not touched (not
+        // even to put it in order)
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        set_entry1(&mut destination_db, "same", 100, &[("future", 500), ("v50", 50)]);
+        set_entry1(
+            &mut source_db,
+            "same",
+            100,
+            &[("future", 500), ("v50", 50), ("v60", 60)],
+        );
+        let log = destination_db.merge(&source_db).unwrap();
+        assert_eq!(log.events.len(), 0);
+        assert_eq!(titles(&destination_db), ["future", "v50"]);
+    }
+
+    /// Entries without a history, or with an empty one, merge.
+    #[test]
+    fn test_merge_history_with_empty_histories() {
+        for (dest_none, source_none) in [(true, true), (true, false), (false, true), (false, false)] {
+            // (the destination's time, the source's time, the entry after the merge, its history)
+            for (dest_secs, source_secs, current, filed) in
+                [(100, 200, "src", "dest"), (300, 200, "dest", "src")]
+            {
+                let mut destination_db = create_test_database();
+                let mut source_db = destination_db.clone();
+                set_entry1(&mut destination_db, "dest", dest_secs, &[]);
+                set_entry1(&mut source_db, "src", source_secs, &[]);
+                if dest_none {
+                    destination_db.entries.get_mut(&ENTRY1_ID).unwrap().history = None;
+                }
+                if source_none {
+                    source_db.entries.get_mut(&ENTRY1_ID).unwrap().history = None;
+                }
+
+                destination_db.merge(&source_db).unwrap();
+                assert_eq!(
+                    destination_db.entry(ENTRY1_ID).unwrap().get(fields::TITLE),
+                    Some(current)
+                );
+                assert_eq!(titles(&destination_db), [filed]);
+            }
+        }
+    }
+
+    /// History versions without a modification time are taken as the oldest, with a warning.
+    #[test]
+    fn test_merge_history_with_versions_without_a_time() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        set_entry1(&mut destination_db, "dest", 100, &[("v10", 10)]);
+        set_entry1(&mut source_db, "src", 200, &[("v20", 20)]);
+        let untimed = version(&destination_db, "untimed", None);
+        destination_db
+            .entries
+            .get_mut(&ENTRY1_ID)
+            .unwrap()
+            .history
+            .as_mut()
+            .unwrap()
+            .entries
+            .insert(1, untimed);
+        let untimed = version(&source_db, "source untimed", None);
+        source_db
+            .entries
+            .get_mut(&ENTRY1_ID)
+            .unwrap()
+            .history
+            .as_mut()
+            .unwrap()
+            .entries
+            .push(untimed);
+
+        let log = destination_db.merge(&source_db).unwrap();
+        // two versions without a time, and two versions then at the same time that differ
+        assert_eq!(log.warnings.len(), 3, "{:?}", log.warnings);
+        assert_eq!(
+            titles(&destination_db),
+            ["untimed", "source untimed", "v10", "v20", "dest"]
+        );
+    }
+
+    /// Merging does not apply the limits of the history: only filing a version with edit tracking
+    /// does, and merged versions come from files that were within the limits of their own.
+    #[test]
+    fn test_merge_does_not_apply_the_history_limits() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        destination_db.meta.history_max_items = Some(1);
+        destination_db.meta.history_max_size = Some(1);
+        set_entry1(&mut destination_db, "dest", 100, &[("v10", 10), ("v30", 30)]);
+        set_entry1(&mut source_db, "src", 200, &[("v20", 20), ("v40", 40)]);
+
+        destination_db.merge(&source_db).unwrap();
+        assert_eq!(titles(&destination_db), ["v10", "v20", "v30", "v40", "dest"]);
+    }
+
+    /// A deterministic pseudo-random number generator: no dependency, the same cases every run.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, below: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % below
+        }
+    }
+
+    /// Whether two versions are the same version: the same modification time, the same contents
+    /// and the same times a file stores for a version, apart from the last access time and the
+    /// usage count. (Written out here, apart from `are_versions_identical`.)
+    fn same_version(a: &Entry, b: &Entry) -> bool {
+        let (ta, tb) = (&a.times, &b.times);
+        ta.last_modification == tb.last_modification
+            && ta.creation == tb.creation
+            && ta.expiry == tb.expiry
+            && ta.expires == tb.expires
+            && ta.location_changed == tb.location_changed
+            && a.fields == b.fields
+            && a.autotype == b.autotype
+            && a.tags == b.tags
+            && a.custom_data == b.custom_data
+            && a.icon == b.icon
+            && a.fallback_icon_id == b.fallback_icon_id
+            && a.foreground_color == b.foreground_color
+            && a.background_color == b.background_color
+            && a.override_url == b.override_url
+            && a.quality_check == b.quality_check
+            && a.attachments == b.attachments
+    }
+
+    /// Merging databases with histories that are in no order, have duplicates, versions without a
+    /// time, versions newer than the entry and attachments and custom icons in all of them
+    /// never panics, and what comes out has right back-references. When the entry is the same on
+    /// both sides, its history is left exactly as it was. Otherwise the merged history is in
+    /// order, has no two identical versions, and has every distinct version of either history.
+    #[test]
+    fn test_merge_history_random_histories() {
+        let mut base = create_test_database();
+        let mut attachment_ids = Vec::new();
+        let mut icon_ids = Vec::new();
+        for i in 0..2u8 {
+            let mut holder = base.entry_mut(ENTRY2_ID).unwrap();
+            attachment_ids.push(
+                holder
+                    .add_attachment(format!("holder{}", i), crate::db::Value::unprotected(vec![i]))
+                    .id(),
+            );
+            icon_ids.push(holder.set_icon_custom_new(vec![i]).id());
+        }
+        // only the last icon is the holder's: the other one is only used by history versions
+        let attachment_ids = attachment_ids;
+        let icon_ids = icon_ids;
+
+        // what a merge takes as the time of a version, of the destination's entry, and of the
+        // source's: a missing time is the epoch for a version and the source's entry, and "now"
+        // for the destination's entry
+        let version_time = |e: &Entry| e.times.last_modification.unwrap_or_else(Times::epoch);
+        let normalized = |e: &Entry| {
+            let mut e = e.clone();
+            e.times.last_modification = Some(version_time(&e));
+            e
+        };
+
+        let mut rng = Lcg(0x5eed);
+        let mut unchanged_cases = 0;
+        let mut distinct_total = 0;
+        for _case in 0..600 {
+            let mut dbs = [base.clone(), base.clone()];
+            for db in dbs.iter_mut() {
+                let count = rng.next(6);
+                let mut versions = Vec::new();
+                for _ in 0..count {
+                    let time = if rng.next(8) == 0 {
+                        None
+                    } else {
+                        Some(rng.next(8) as i64)
+                    };
+                    let title = ["a", "b", "c"][rng.next(3) as usize];
+                    let mut v = version(db, title, time);
+                    match rng.next(3) {
+                        0 => {}
+                        n => {
+                            let id = attachment_ids[(n - 1) as usize];
+                            v.attachments.insert("file".to_string(), id);
+                        }
+                    }
+                    if rng.next(2) == 0 {
+                        v.icon = Some(crate::db::Icon::Custom(icon_ids[rng.next(2) as usize]));
+                    }
+                    // what only some of the versions of a version differ in
+                    v.times.expiry = at(rng.next(2) as i64);
+                    v.times.expires = [None, Some(false), Some(true)][rng.next(3) as usize];
+                    v.times.creation = Some(at(rng.next(2) as i64));
+                    v.times.location_changed = Some(at(rng.next(2) as i64));
+                    // and what does not matter
+                    v.times.last_access = Some(at(rng.next(3) as i64));
+                    v.times.usage_count = Some(rng.next(3) as usize);
+                    versions.push(v);
+                }
+                let current_time = if rng.next(10) == 0 {
+                    None
+                } else {
+                    Some(rng.next(10) as i64)
+                };
+                let current = version(db, ["a", "b", "c"][rng.next(3) as usize], current_time);
+                let entry = db.entries.get_mut(&ENTRY1_ID).unwrap();
+                entry.fields = current.fields;
+                entry.times.last_modification = current.times.last_modification;
+                entry.history = if rng.next(5) == 0 {
+                    None
+                } else {
+                    Some(History { entries: versions })
+                };
+
+                db.remove_unused_attachments();
+                db.assert_refs_consistent();
+            }
+
+            let [first, second] = dbs;
+            // each one merged with the other, as the destination
+            for (dest, source) in [(&first, &second), (&second, &first)] {
+                let mut merged_db = dest.clone();
+                merged_db.merge(source).unwrap();
+                merged_db.assert_refs_consistent();
+
+                let dest_entry = dest.entries.get(&ENTRY1_ID).unwrap();
+                let source_entry = source.entries.get(&ENTRY1_ID).unwrap();
+                let merged_entry = merged_db.entries.get(&ENTRY1_ID).unwrap();
+
+                let dest_time = dest_entry.times.last_modification.unwrap_or_else(Times::now);
+                let source_time = version_time(source_entry);
+                let same_entry =
+                    dest_time == source_time && !have_entry_contents_diverged(dest_entry, source_entry);
+
+                if same_entry {
+                    // nothing to merge: the history is as it was
+                    unchanged_cases += 1;
+                    assert_eq!(merged_entry, dest_entry);
+                    continue;
+                }
+
+                // the current entry: the newer one, and the destination's when it is not clear
+                let winner = if dest_time >= source_time {
+                    dest_entry
+                } else {
+                    source_entry
+                };
+                assert_eq!(merged_entry.fields, winner.fields);
+                assert_eq!(
+                    merged_entry.times.last_modification,
+                    winner.times.last_modification
+                );
+
+                let merged = merged_entry.history.clone().unwrap_or_default();
+                assert_history_ordered(&merged);
+                // no two versions are the same version
+                for (i, a) in merged.entries.iter().enumerate() {
+                    for b in &merged.entries[i + 1..] {
+                        assert!(!same_version(a, b), "a duplicate in {:?}", titles(&merged_db));
+                    }
+                }
+                // and none that is not the same as another is lost
+                let inputs = [dest_entry, source_entry]
+                    .iter()
+                    .flat_map(|e| e.history.iter().flat_map(|h| h.entries.iter()))
+                    .map(normalized)
+                    .collect::<Vec<_>>();
+                for input in &inputs {
+                    distinct_total += 1;
+                    assert!(
+                        merged.entries.iter().any(|v| same_version(v, input)),
+                        "a version was lost: {:?} not in {:?}",
+                        input.get(fields::TITLE),
+                        merged
+                            .entries
+                            .iter()
+                            .map(|v| v.get(fields::TITLE))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                // every version of the result is one of the inputs, or the entry that was replaced
+                // (or the one that was not taken)
+                let replaced = [normalized(dest_entry), normalized(source_entry)];
+                for v in &merged.entries {
+                    assert!(
+                        inputs
+                            .iter()
+                            .chain(replaced.iter())
+                            .any(|input| same_version(v, input)),
+                        "a version that nobody had: {:?}",
+                        v.get(fields::TITLE)
+                    );
+                }
+            }
+        }
+        // the cases were not all of the one kind
+        assert!(unchanged_cases > 10, "{}", unchanged_cases);
+        assert!(distinct_total > 1000, "{}", distinct_total);
+    }
+
+    // ---- Histories where versions differ in the times a file stores, and where they do not ----
+
+    /// Make the history of ENTRY1 the given versions of it ("dest" at 100 is the entry).
+    fn with_versions(db: &mut Database, title: &str, secs: i64, versions: Vec<Entry>) {
+        set_entry1(db, title, secs, &[]);
+        db.entries.get_mut(&ENTRY1_ID).unwrap().history = Some(History { entries: versions });
+    }
+
+    /// Two versions of the same modification time that differ in one thing a file stores, but
+    /// not in the contents, are two versions; the ones that differ only in the last access time
+    /// and the usage count are one.
+    #[test]
+    fn test_merge_history_keeps_versions_that_differ_in_the_times_a_file_stores() {
+        type Change = fn(&mut Entry);
+        let changes: [(&str, Change, bool); 7] = [
+            ("expiry", |e| e.times.expiry = at(999), true),
+            ("expires", |e| e.times.expires = Some(true), true),
+            ("creation", |e| e.times.creation = Some(at(1)), true),
+            (
+                "location changed",
+                |e| e.times.location_changed = Some(at(1)),
+                true,
+            ),
+            ("contents", |e| e.tags.push("t".to_string()), true),
+            ("last access", |e| e.times.last_access = Some(at(777)), false),
+            ("usage count", |e| e.times.usage_count = Some(42), false),
+        ];
+
+        for (name, change, distinct) in changes {
+            // within one history (the entry is replaced by the source's) and across the two
+            for within in [true, false] {
+                let mut destination_db = create_test_database();
+                let mut source_db = destination_db.clone();
+                set_entry1(&mut destination_db, "dest", 100, &[]);
+                set_entry1(&mut source_db, "src", 200, &[]);
+                let first = version(&destination_db, "v10", Some(10));
+                let mut second = first.clone();
+                change(&mut second);
+                if within {
+                    with_versions(
+                        &mut destination_db,
+                        "dest",
+                        100,
+                        vec![first.clone(), second.clone()],
+                    );
+                } else {
+                    with_versions(&mut destination_db, "dest", 100, vec![first.clone()]);
+                    with_versions(&mut source_db, "src", 200, vec![second.clone()]);
+                }
+
+                let log = destination_db.merge(&source_db).unwrap();
+                let history = destination_db
+                    .entries
+                    .get(&ENTRY1_ID)
+                    .unwrap()
+                    .history
+                    .clone()
+                    .unwrap();
+                // the versions, and the entry that was replaced
+                let expected = if distinct { 3 } else { 2 };
+                assert_eq!(history.entries.len(), expected, "{} (within: {})", name, within);
+                if distinct {
+                    assert_eq!(history.entries[0], first, "{} (within: {})", name, within);
+                    assert_eq!(history.entries[1], second, "{} (within: {})", name, within);
+                } else {
+                    assert_eq!(history.entries[0], first, "{} (within: {})", name, within);
+                }
+                // a version with other contents and the same time, from the other history, is
+                // told of
+                let warnings = if name == "contents" && !within { 1 } else { 0 };
+                assert_eq!(log.warnings.len(), warnings, "{} {:?}", name, log.warnings);
+                destination_db.assert_refs_consistent();
+
+                // merging again changes nothing
+                let again = destination_db.merge(&source_db).unwrap();
+                assert_eq!(again.events.len(), 0, "{}", name);
+                assert_eq!(
+                    destination_db
+                        .entries
+                        .get(&ENTRY1_ID)
+                        .unwrap()
+                        .history
+                        .as_ref()
+                        .unwrap(),
+                    &history,
+                    "{}",
+                    name
+                );
+            }
+        }
+    }
+
+    /// The version that goes in the history because the entry is replaced, or is not taken, is
+    /// the same as another one only when it is the same version in the sense above.
+    #[test]
+    fn test_merge_history_files_a_replaced_entry_that_differs_only_in_its_expiry() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        set_entry1(&mut destination_db, "dest", 100, &[]);
+        set_entry1(&mut source_db, "src", 200, &[]);
+        // the destination has a version like its current entry, apart from the expiry
+        let mut like_current = version(&destination_db, "dest", Some(100));
+        like_current.times.expiry = at(5);
+        with_versions(&mut destination_db, "dest", 100, vec![like_current.clone()]);
+
+        let log = destination_db.merge(&source_db).unwrap();
+        assert_eq!(log.events.len(), 1);
+        let history = destination_db
+            .entries
+            .get(&ENTRY1_ID)
+            .unwrap()
+            .history
+            .clone()
+            .unwrap();
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(history.entries[0], like_current);
+        assert_eq!(history.entries[1].get(fields::TITLE), Some("dest"));
+        assert_ne!(history.entries[1].times.expiry, like_current.times.expiry);
+    }
+
+    /// When the entry is the same on both sides the history of the destination is not touched:
+    /// not put in order, not stripped of duplicates (not even of those that differ only in the
+    /// expiry), and the versions without a time keep having none; the source's is not brought over.
+    #[test]
+    fn test_merge_leaves_the_history_alone_when_the_entry_is_unchanged() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        set_entry1(&mut destination_db, "same", 100, &[]);
+        set_entry1(&mut source_db, "same", 100, &[]);
+
+        let mut expiring = version(&destination_db, "v10", Some(10));
+        expiring.times.expiry = at(999);
+        let versions = vec![
+            version(&destination_db, "future", Some(500)),
+            version(&destination_db, "v10", Some(10)),
+            expiring,
+            version(&destination_db, "untimed", None),
+            version(&destination_db, "v10", Some(10)),
+            version(&destination_db, "v5", Some(5)),
+        ];
+        with_versions(&mut destination_db, "same", 100, versions);
+        let longer = vec![
+            version(&source_db, "v10", Some(10)),
+            version(&source_db, "v60", Some(60)),
+        ];
+        with_versions(&mut source_db, "same", 100, longer);
+        let before = destination_db.clone();
+
+        let log = destination_db.merge(&source_db).unwrap();
+        assert_eq!(log.events.len(), 0);
+        assert_eq!(log.warnings.len(), 0, "{:?}", log.warnings);
+        assert_eq!(destination_db, before);
+        assert!(destination_db
+            .entries
+            .get(&ENTRY1_ID)
+            .unwrap()
+            .history
+            .as_ref()
+            .unwrap()
+            .entries[3]
+            .times
+            .last_modification
+            .is_none());
+    }
+
+    /// Merging a database with a clone of itself leaves everything as it was, histories that are
+    /// in no order, with duplicates and versions without a time included, and reports nothing.
+    #[test]
+    fn test_merge_with_a_clone_of_itself_changes_nothing() {
+        let mut db = create_test_database();
+        set_entry1(&mut db, "one", 100, &[]);
+        let mut expiring = version(&db, "v10", Some(10));
+        expiring.times.expiry = at(999);
+        let mut with_attachment = version(&db, "v20", Some(20));
+        with_attachment.times.last_access = Some(at(3));
+        let versions = vec![
+            version(&db, "future", Some(500)),
+            version(&db, "v10", Some(10)),
+            expiring,
+            version(&db, "untimed", None),
+            version(&db, "v10", Some(10)),
+            with_attachment,
+        ];
+        with_versions(&mut db, "one", 100, versions);
+        set_entry1(&mut db, "one", 100, &[]);
+        let versions = vec![
+            version(&db, "future", Some(500)),
+            version(&db, "v10", Some(10)),
+            version(&db, "untimed", None),
+            version(&db, "v10", Some(10)),
+            version(&db, "v20", Some(20)),
+        ];
+        with_versions(&mut db, "one", 100, versions);
+        {
+            let mut holder = db.entry_mut(ENTRY2_ID).unwrap();
+            holder.add_attachment("a.bin", crate::db::Value::unprotected(vec![1, 2, 3]));
+            holder.edit_tracking(|e| e.set_unprotected(fields::TITLE, "entry2 edited"));
+            holder.set_icon_custom_new(vec![7]);
+        }
+        // the history of the second entry is turned into the order this library used to write
+        db.entries
+            .get_mut(&ENTRY2_ID)
+            .unwrap()
+            .history
+            .as_mut()
+            .unwrap()
+            .entries
+            .reverse();
+        db.remove_unused_attachments();
+        db.assert_refs_consistent();
+
+        let before = db.clone();
+        let log = db.merge(&before).unwrap();
+        assert_eq!(log.events.len(), 0, "{:?}", log.events);
+        assert_eq!(log.warnings.len(), 0, "{:?}", log.warnings);
+        assert_eq!(db, before);
+        db.assert_refs_consistent();
+    }
+
+    // ---- The back-references of custom icons after a merge ----
+
+    /// A custom icon, with no back-references.
+    fn custom_icon(id: CustomIconId, secs: i64, data: u8) -> CustomIcon {
+        CustomIcon {
+            id,
+            entries: HashSet::new(),
+            groups: HashSet::new(),
+            name: None,
+            last_modification_time: Some(at(secs)),
+            data: vec![data],
+        }
+    }
+
+    /// Everything a client can reach through an icon's back-references, as `entries(true)` and
+    /// `groups()` give it: this panics when a reference is stale. Returns the titles of the
+    /// entries and versions, and the names of the groups.
+    fn walk_icon_users(db: &Database, id: CustomIconId) -> (Vec<String>, Vec<String>) {
+        let icon = db.custom_icon(id).unwrap();
+        let mut entries: Vec<String> = icon
+            .entries(true)
+            .map(|e| e.get(fields::TITLE).unwrap_or("").to_string())
+            .collect();
+        entries.sort();
+        let mut groups: Vec<String> = icon.groups().map(|g| g.name.clone()).collect();
+        groups.sort();
+        (entries, groups)
+    }
+
+    fn icon_refs(db: &Database, id: CustomIconId) -> (HashSet<(EntryId, Option<usize>)>, HashSet<GroupId>) {
+        let icon = db.custom_icons.get(&id).unwrap();
+        (icon.entries.clone(), icon.groups.clone())
+    }
+
+    const ICON_X: CustomIconId = CustomIconId::from_uuid(uuid!("00000000-0000-0000-0000-0000000000a1"));
+    const ICON_Y: CustomIconId = CustomIconId::from_uuid(uuid!("00000000-0000-0000-0000-0000000000a2"));
+
+    /// The entry is the same on both sides, so the history of the destination stays; the source's
+    /// is longer, and uses a newer version of the icon at positions 1 to 3, which it has
+    /// back-references for. The destination's icon must not get those.
+    #[test]
+    fn test_merge_icon_from_a_longer_source_history_leaves_no_stale_references() {
+        for dest_history_uses_icon in [false, true] {
+            let mut destination_db = create_test_database();
+            let mut source_db = destination_db.clone();
+            for (db, secs) in [(&mut destination_db, 5), (&mut source_db, 50)] {
+                db.custom_icons
+                    .insert(ICON_X, custom_icon(ICON_X, secs, secs as u8));
+            }
+
+            let mut v10 = version(&destination_db, "v10", Some(10));
+            if dest_history_uses_icon {
+                v10.icon = Some(Icon::Custom(ICON_X));
+            }
+            with_versions(&mut destination_db, "same", 100, vec![v10.clone()]);
+            destination_db.rebuild_icon_refs();
+
+            let mut versions = vec![v10];
+            for secs in [20, 30, 40] {
+                let mut v = version(&source_db, &format!("v{}", secs), Some(secs));
+                v.icon = Some(Icon::Custom(ICON_X));
+                versions.push(v);
+            }
+            with_versions(&mut source_db, "same", 100, versions);
+            source_db.rebuild_icon_refs();
+            assert_eq!(
+                icon_refs(&source_db, ICON_X).0.len(),
+                3 + dest_history_uses_icon as usize
+            );
+
+            let log = destination_db.merge(&source_db).unwrap();
+            // the icon is the source's, newer one
+            assert_eq!(destination_db.custom_icons[&ICON_X].data, vec![50]);
+            assert_eq!(log.events.len(), 1, "{:?}", log.events);
+            assert_eq!(titles(&destination_db), ["v10"]);
+
+            let expected: HashSet<_> = if dest_history_uses_icon {
+                vec![(ENTRY1_ID, Some(0))].into_iter().collect()
+            } else {
+                HashSet::new()
+            };
+            assert_eq!(icon_refs(&destination_db, ICON_X), (expected, HashSet::new()));
+            destination_db.assert_refs_consistent();
+            let (users, _) = walk_icon_users(&destination_db, ICON_X);
+            assert_eq!(users.len(), dest_history_uses_icon as usize);
+        }
+    }
+
+    /// An icon that only history versions use, in a merge that changes the history: the sets are
+    /// exactly what the merged database has.
+    #[test]
+    fn test_merge_icons_used_by_history_versions_only() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        for db in [&mut destination_db, &mut source_db] {
+            db.custom_icons.insert(ICON_X, custom_icon(ICON_X, 5, 1));
+            db.custom_icons.insert(ICON_Y, custom_icon(ICON_Y, 5, 2));
+        }
+        // the source's Y is newer, and it has more versions with icons than the destination
+        source_db.custom_icons.insert(ICON_Y, custom_icon(ICON_Y, 60, 3));
+
+        let with_icon = |db: &Database, title: &str, secs: i64, icon: CustomIconId| {
+            let mut v = version(db, title, Some(secs));
+            v.icon = Some(Icon::Custom(icon));
+            v
+        };
+        let dest_versions = vec![
+            with_icon(&destination_db, "d10", 10, ICON_X),
+            with_icon(&destination_db, "d30", 30, ICON_Y),
+        ];
+        with_versions(&mut destination_db, "dest", 100, dest_versions);
+        let source_versions = vec![
+            with_icon(&source_db, "s20", 20, ICON_Y),
+            with_icon(&source_db, "s25", 25, ICON_X),
+            with_icon(&source_db, "s40", 40, ICON_Y),
+        ];
+        with_versions(&mut source_db, "src", 200, source_versions);
+        destination_db.rebuild_icon_refs();
+        source_db.rebuild_icon_refs();
+
+        destination_db.merge(&source_db).unwrap();
+        // d10 s20 s25 d30 s40 dest
+        assert_eq!(
+            titles(&destination_db),
+            ["d10", "s20", "s25", "d30", "s40", "dest"]
+        );
+        assert_eq!(destination_db.custom_icons[&ICON_Y].data, vec![3]);
+        destination_db.assert_refs_consistent();
+        assert_eq!(
+            icon_refs(&destination_db, ICON_X),
+            (
+                vec![(ENTRY1_ID, Some(0)), (ENTRY1_ID, Some(2))]
+                    .into_iter()
+                    .collect(),
+                HashSet::new()
+            )
+        );
+        assert_eq!(
+            icon_refs(&destination_db, ICON_Y),
+            (
+                vec![(ENTRY1_ID, Some(1)), (ENTRY1_ID, Some(3)), (ENTRY1_ID, Some(4))]
+                    .into_iter()
+                    .collect(),
+                HashSet::new()
+            )
+        );
+        assert_eq!(walk_icon_users(&destination_db, ICON_X).0, ["d10", "s25"]);
+        assert_eq!(walk_icon_users(&destination_db, ICON_Y).0, ["d30", "s20", "s40"]);
+
+        // and the other way round, where the entry is then the same on both sides, so that the
+        // source keeps the history it has
+        source_db.merge(&destination_db).unwrap();
+        source_db.assert_refs_consistent();
+        assert_eq!(titles(&source_db), ["s20", "s25", "s40"]);
+        assert_eq!(walk_icon_users(&source_db, ICON_X).0, ["s25"]);
+        assert_eq!(walk_icon_users(&source_db, ICON_Y).0, ["s20", "s40"]);
+    }
+
+    /// Groups with custom icons: those the source's group says it has are not taken over when
+    /// the group is not (a group that was deleted in the destination), and are right when it is.
+    #[test]
+    fn test_merge_icon_references_of_groups() {
+        // a group of the source that the destination deleted, with a new icon of its own
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        let new_group = GroupId::from_uuid(uuid!("00000000-0000-0000-0000-0000000000b1"));
+        source_db
+            .root_mut()
+            .add_group_with_id(new_group)
+            .unwrap()
+            .edit(|g| {
+                g.name = "new".to_string();
+                g.times.last_modification = Some(at(50));
+            });
+        source_db.custom_icons.insert(ICON_X, custom_icon(ICON_X, 50, 1));
+        source_db.groups.get_mut(&new_group).unwrap().icon = Some(Icon::Custom(ICON_X));
+        source_db.rebuild_icon_refs();
+        assert_eq!(icon_refs(&source_db, ICON_X).1.len(), 1);
+        destination_db
+            .deleted_objects
+            .insert(new_group.uuid(), Some(at(80)));
+
+        destination_db.merge(&source_db).unwrap();
+        assert!(destination_db.group(new_group).is_none());
+        assert_eq!(destination_db.custom_icons[&ICON_X].data, vec![1]);
+        assert_eq!(
+            icon_refs(&destination_db, ICON_X),
+            (HashSet::new(), HashSet::new())
+        );
+        assert_eq!(walk_icon_users(&destination_db, ICON_X), (vec![], vec![]));
+
+        // a group both have, which the source changed to use a newer icon, and one the
+        // destination changed: the destination's icon is the one that is used
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        for (db, secs) in [(&mut destination_db, 5), (&mut source_db, 50)] {
+            db.custom_icons
+                .insert(ICON_X, custom_icon(ICON_X, secs, secs as u8));
+            db.custom_icons
+                .insert(ICON_Y, custom_icon(ICON_Y, secs, secs as u8));
+        }
+        // GROUP1 is newer in the source, and uses X there; GROUP2 is newer in the destination
+        source_db.groups.get_mut(&GROUP1_ID).unwrap().icon = Some(Icon::Custom(ICON_X));
+        source_db
+            .groups
+            .get_mut(&GROUP1_ID)
+            .unwrap()
+            .times
+            .last_modification = Some(at(70));
+        destination_db
+            .groups
+            .get_mut(&GROUP1_ID)
+            .unwrap()
+            .times
+            .last_modification = Some(at(10));
+        source_db.groups.get_mut(&GROUP2_ID).unwrap().icon = Some(Icon::Custom(ICON_Y));
+        source_db
+            .groups
+            .get_mut(&GROUP2_ID)
+            .unwrap()
+            .times
+            .last_modification = Some(at(20));
+        destination_db
+            .groups
+            .get_mut(&GROUP2_ID)
+            .unwrap()
+            .times
+            .last_modification = Some(at(30));
+        source_db.rebuild_icon_refs();
+        destination_db.rebuild_icon_refs();
+
+        destination_db.merge(&source_db).unwrap();
+        assert_eq!(
+            icon_refs(&destination_db, ICON_X),
+            (HashSet::new(), vec![GROUP1_ID].into_iter().collect())
+        );
+        assert_eq!(
+            icon_refs(&destination_db, ICON_Y),
+            (HashSet::new(), HashSet::new())
+        );
+        assert_eq!(
+            walk_icon_users(&destination_db, ICON_X),
+            (vec![], vec!["group1".to_string()])
+        );
+        assert_eq!(walk_icon_users(&destination_db, ICON_Y), (vec![], vec![]));
+    }
+
+    /// Icons that are the same on both sides but for who uses them are not a divergence.
+    #[test]
+    fn test_merge_icons_with_other_users_are_not_diverged() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+        for db in [&mut destination_db, &mut source_db] {
+            db.custom_icons.insert(ICON_X, custom_icon(ICON_X, 5, 1));
+        }
+        source_db.groups.get_mut(&GROUP1_ID).unwrap().icon = Some(Icon::Custom(ICON_X));
+        source_db
+            .groups
+            .get_mut(&GROUP1_ID)
+            .unwrap()
+            .times
+            .last_modification = Some(at(70));
+        destination_db
+            .groups
+            .get_mut(&GROUP1_ID)
+            .unwrap()
+            .times
+            .last_modification = Some(at(10));
+        source_db.rebuild_icon_refs();
+
+        let log = destination_db.merge(&source_db).unwrap();
+        assert_eq!(log.warnings.len(), 0, "{:?}", log.warnings);
+    }
+
+    /// Dropping the histories of the entries (as `kp-purge-history` does) and then calling
+    /// `remove_unused_attachments` leaves every attachment and icon with the users that are left.
+    #[test]
+    fn test_purging_the_history_leaves_no_stale_references() {
+        let mut db = create_test_database();
+        db.custom_icons.insert(ICON_X, custom_icon(ICON_X, 5, 1));
+        db.custom_icons.insert(ICON_Y, custom_icon(ICON_Y, 5, 2));
+        db.groups.get_mut(&GROUP1_ID).unwrap().icon = Some(Icon::Custom(ICON_Y));
+        {
+            let mut holder = db.entry_mut(ENTRY1_ID).unwrap();
+            holder.add_attachment("kept.bin", crate::db::Value::unprotected(vec![1]));
+            holder.add_attachment("old.bin", crate::db::Value::unprotected(vec![2]));
+        }
+        // X is the icon of the entry, and Y of a group and of the history only
+        db.entries.get_mut(&ENTRY1_ID).unwrap().icon = Some(Icon::Custom(ICON_X));
+        let mut old = version(&db, "old", Some(10));
+        old.icon = Some(Icon::Custom(ICON_Y));
+        old.attachments.shift_remove("kept.bin");
+        let mut older = version(&db, "older", Some(5));
+        older.icon = Some(Icon::Custom(ICON_X));
+        db.entries.get_mut(&ENTRY1_ID).unwrap().history = Some(History {
+            entries: vec![older, old.clone(), old],
+        });
+        // "old.bin" is used by the history only
+        db.entries
+            .get_mut(&ENTRY1_ID)
+            .unwrap()
+            .attachments
+            .shift_remove("old.bin");
+        db.remove_unused_attachments();
+        db.assert_refs_consistent();
+        assert_eq!(icon_refs(&db, ICON_Y).0.len(), 2);
+        assert_eq!(db.num_attachments(), 2);
+
+        // what kp-purge-history does
+        db.entries.get_mut(&ENTRY1_ID).unwrap().history = None;
+        assert_eq!(db.remove_unused_attachments(), 1);
+        db.assert_refs_consistent();
+        assert_eq!(db.num_attachments(), 1);
+        assert_eq!(
+            icon_refs(&db, ICON_X),
+            (vec![(ENTRY1_ID, None)].into_iter().collect(), HashSet::new())
+        );
+        assert_eq!(
+            icon_refs(&db, ICON_Y),
+            (HashSet::new(), vec![GROUP1_ID].into_iter().collect())
+        );
+        for id in [ICON_X, ICON_Y] {
+            // no panic
+            walk_icon_users(&db, id);
+        }
+        assert_eq!(walk_icon_users(&db, ICON_X), (vec!["entry1".to_string()], vec![]));
     }
 }

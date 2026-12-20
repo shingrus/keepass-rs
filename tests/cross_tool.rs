@@ -261,3 +261,119 @@ fn keepassxc_cli_merges_copies_of_our_vault_without_conflicts() {
         stdout
     );
 }
+
+/// Run `keepassxc-cli` with the demo password, and return what it printed.
+fn keepassxc_cli(args: &[&std::ffi::OsStr]) -> String {
+    let mut child = Command::new("keepassxc-cli")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn keepassxc-cli");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{}\n", common::DEMO_PASSWORD).as_bytes())
+        .expect("write password");
+    let out = child.wait_with_output().expect("wait keepassxc-cli");
+    assert!(
+        out.status.success(),
+        "keepassxc-cli {:?} failed: {} stderr={}",
+        args,
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The values of the "Notes" field in the `<History>` of an exported XML document, in the order
+/// they are in.
+fn history_notes(xml: &str) -> Vec<String> {
+    let history = &xml[xml.find("<History>").expect("a history")..xml.rfind("</History>").expect("a history")];
+    history
+        .split("<Key>Notes</Key>")
+        .skip(1)
+        .map(|rest| {
+            let value = rest.split("<Value").nth(1).expect("a value");
+            let value = &value[value.find('>').expect("a tag end") + 1..];
+            value.split('<').next().unwrap().to_string()
+        })
+        .collect()
+}
+
+/// The history an entry edited with edit tracking has is oldest first for KeePassXC too, and
+/// KeePassXC appends its own versions after ours, which we read in the same order.
+///
+/// Needs `keepassxc-cli` (the test is ignored when it is not on the PATH; on macOS it is in
+/// `/Applications/KeePassXC.app/Contents/MacOS`) and takes a few seconds, because versions need
+/// distinct modification times, which have a resolution of a second.
+#[test_with::executable(keepassxc-cli)]
+fn keepassxc_cli_sees_the_history_in_the_order_we_write_it() {
+    use std::ffi::OsStr;
+
+    let mut db = Database::new();
+    db.config.kdf_config = common::fast_aes_kdf();
+    let id = db
+        .root_mut()
+        .add_entry()
+        .edit(|e| {
+            e.set_unprotected(fields::TITLE, "entry");
+            e.set_unprotected(fields::NOTES, "n0");
+        })
+        .id();
+    for i in 1..=3 {
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        db.entry_mut(id)
+            .unwrap()
+            .edit_tracking(|e| e.set_unprotected(fields::NOTES, format!("n{}", i)));
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("history.kdbx");
+    let key = DatabaseKey::new().with_password(common::DEMO_PASSWORD);
+    std::fs::write(&path, common::save_to_vec(&db, key.clone())).expect("write vault");
+
+    let notes = |db: &Database| -> Vec<String> {
+        db.entry(id)
+            .unwrap()
+            .history
+            .as_ref()
+            .unwrap()
+            .get_entries()
+            .iter()
+            .map(|v| v.get(fields::NOTES).unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(notes(&db), ["n0", "n1", "n2"]);
+
+    // KeePassXC reads our file in the order we wrote it
+    let export = |path: &std::path::Path| {
+        keepassxc_cli(&[
+            OsStr::new("export"),
+            OsStr::new("-q"),
+            OsStr::new("-f"),
+            OsStr::new("xml"),
+            path.as_os_str(),
+        ])
+    };
+    assert_eq!(history_notes(&export(&path)), ["n0", "n1", "n2"]);
+
+    // and when it edits the entry, it appends the version it replaces: after ours
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    keepassxc_cli(&[
+        OsStr::new("edit"),
+        OsStr::new("-q"),
+        OsStr::new("--notes"),
+        OsStr::new("n4"),
+        path.as_os_str(),
+        OsStr::new("/entry"),
+    ]);
+    assert_eq!(history_notes(&export(&path)), ["n0", "n1", "n2", "n3"]);
+
+    // which we read in the same order
+    let reread = Database::open(&mut std::fs::File::open(&path).unwrap(), key).expect("open the edited vault");
+    assert_eq!(notes(&reread), ["n0", "n1", "n2", "n3"]);
+    assert_eq!(reread.entry(id).unwrap().get(fields::NOTES), Some("n4"));
+}

@@ -190,6 +190,296 @@ impl Database {
         }
     }
 
+    /// The IDs of every custom icon that any version of an entry (its current
+    /// version and its history alike) uses.
+    pub(crate) fn entry_icon_ids(&self, entry_id: EntryId) -> Vec<CustomIconId> {
+        let Some(entry) = self.entries.get(&entry_id) else {
+            return Vec::new();
+        };
+        let history = entry.history.iter().flat_map(|h| h.entries.iter());
+        let mut ids: Vec<CustomIconId> = std::iter::once(entry)
+            .chain(history)
+            .filter_map(|version| match version.icon {
+                Some(Icon::Custom(id)) => Some(id),
+                _ => None,
+            })
+            .collect();
+        ids.sort_by_key(|id| id.uuid());
+        ids.dedup();
+        ids
+    }
+
+    /// Bring one entry's back-references on the given custom icons in line
+    /// with what the versions of that entry use now.
+    ///
+    /// Like [Database::sync_attachment_refs], this reads the references from
+    /// the entry itself, so they stay right however its history has shifted
+    /// (a history version a reference points to may have moved or be gone). An
+    /// icon nothing refers to any more stays in the database.
+    pub(crate) fn sync_icon_refs(
+        &mut self,
+        entry_id: EntryId,
+        icon_ids: impl IntoIterator<Item = CustomIconId>,
+    ) {
+        let mut refs: HashSet<(CustomIconId, Option<usize>)> = HashSet::new();
+        if let Some(entry) = self.entries.get(&entry_id) {
+            if let Some(Icon::Custom(id)) = entry.icon {
+                refs.insert((id, None));
+            }
+            if let Some(history) = &entry.history {
+                for (index, version) in history.entries.iter().enumerate() {
+                    if let Some(Icon::Custom(id)) = version.icon {
+                        refs.insert((id, Some(index)));
+                    }
+                }
+            }
+        }
+
+        for icon_id in icon_ids {
+            let Some(icon) = self.custom_icons.get_mut(&icon_id) else {
+                continue;
+            };
+            icon.entries.retain(|&(id, _)| id != entry_id);
+            icon.entries.extend(
+                refs.iter()
+                    .filter(|&&(id, _)| id == icon_id)
+                    .map(|&(_, history_index)| (entry_id, history_index)),
+            );
+        }
+    }
+
+    /// Rebuild the back-references of every custom icon from scratch, from the
+    /// database as it is now: `entries` holds the current version of each entry
+    /// that uses the icon, and each history version that does, by its position in
+    /// the history; `groups` holds the groups that use it.
+    ///
+    /// This is what reading a file does after parsing it. It is what to call
+    /// after anything that copied an icon from another database (a merge), or
+    /// changed the histories of entries without going through the entry API,
+    /// which leaves the positions that icons hold stale. A reference to an icon
+    /// the database does not have is ignored.
+    pub(crate) fn rebuild_icon_refs(&mut self) {
+        for icon in self.custom_icons.values_mut() {
+            icon.entries.clear();
+            icon.groups.clear();
+        }
+
+        for (entry_id, entry) in &self.entries {
+            let history = entry
+                .history
+                .iter()
+                .flat_map(|h| h.entries.iter().enumerate().map(|(i, v)| (Some(i), v)));
+            for (index, version) in std::iter::once((None, entry)).chain(history) {
+                if let Some(Icon::Custom(icon_id)) = &version.icon {
+                    if let Some(icon) = self.custom_icons.get_mut(icon_id) {
+                        icon.entries.insert((*entry_id, index));
+                    }
+                }
+            }
+        }
+
+        for (group_id, group) in &self.groups {
+            if let Some(Icon::Custom(icon_id)) = &group.icon {
+                if let Some(icon) = self.custom_icons.get_mut(icon_id) {
+                    icon.groups.insert(*group_id);
+                }
+            }
+        }
+    }
+
+    /// The size of one version of an entry, as counted against the database's
+    /// `history_max_size` (`Meta::history_max_size`).
+    ///
+    /// KeePass counts the size an entry has in a file, and clients differ in the
+    /// details. This follows KeePassXC 2.7, which was measured. It is the sum of
+    /// the lengths in bytes (UTF-8) of
+    ///
+    /// - the name and the value of every field,
+    /// - the name of every attachment and the size of its data (0 when the
+    ///   database has no such attachment),
+    /// - every tag,
+    /// - the window and the sequence of every Auto-Type association,
+    /// - the key and the value of every custom data item (the value of a binary
+    ///   one is its bytes; a missing value counts 0).
+    ///
+    /// The URL override and the default Auto-Type sequence are not counted (as
+    /// KeePassXC does not), and neither are times, colors, icons and the fixed
+    /// overhead KeePass adds per entry. An attachment is counted in every
+    /// version that has it, also when several versions share its data (so does
+    /// KeePassXC).
+    pub(crate) fn history_version_size(&self, version: &Entry) -> usize {
+        let fields: usize = version.fields.iter().map(|(k, v)| k.len() + v.get().len()).sum();
+        let attachments: usize = version
+            .attachments
+            .iter()
+            .map(|(name, id)| name.len() + self.attachments.get(id).map_or(0, |a| a.data.get().len()))
+            .sum();
+        let tags: usize = version.tags.iter().map(String::len).sum();
+        let autotype = version.autotype.as_ref().map_or(0, |at| {
+            at.associations
+                .iter()
+                .map(|a| a.window.len() + a.sequence.len())
+                .sum::<usize>()
+        });
+        let custom_data: usize = version
+            .custom_data
+            .iter()
+            .map(|(key, item)| {
+                key.len()
+                    + match &item.value {
+                        Some(CustomDataValue::String(s)) => s.len(),
+                        Some(CustomDataValue::Binary(b)) => b.len(),
+                        None => 0,
+                    }
+            })
+            .sum();
+        fields
+            .saturating_add(attachments)
+            .saturating_add(tags)
+            .saturating_add(autotype)
+            .saturating_add(custom_data)
+    }
+
+    /// Remove the oldest versions from an entry's history until it is within the
+    /// limits of the database's metadata, as KeePass does when it adds a version
+    /// (`RemoveOldestBackup`):
+    ///
+    /// 1. while there are more versions than `history_max_items` (when it is
+    ///    0 or more), remove the oldest one;
+    /// 2. then while the versions are together larger than `history_max_size`
+    ///    (when it is 0 or more; see [Database::history_version_size]), remove
+    ///    the oldest one.
+    ///
+    /// The oldest version is the one with the smallest last modification time,
+    /// wherever it is in the history: histories that other clients wrote, and
+    /// this library before it kept them oldest first, may have the newest
+    /// version first. Versions with the same time, and versions without a time
+    /// (which count as older than any version with one), are taken in the order
+    /// they have in the history, the first one first. The versions that are
+    /// left keep their order.
+    ///
+    /// A limit that is negative or missing is no limit. The back-references of
+    /// attachments and custom icons on the entry are brought up to date, and an
+    /// attachment that nothing refers to any more is removed. Returns how many
+    /// versions were removed.
+    pub(crate) fn enforce_history_limits(&mut self, entry_id: EntryId) -> usize {
+        let max_items = self
+            .meta
+            .history_max_items
+            .filter(|n| *n >= 0)
+            .map(|n| n as usize);
+        let max_size = self.meta.history_max_size.filter(|n| *n >= 0).map(|n| n as usize);
+        if max_items.is_none() && max_size.is_none() {
+            return 0;
+        }
+        let Some(history) = self.entries.get(&entry_id).and_then(|e| e.history.as_ref()) else {
+            return 0;
+        };
+
+        // the positions of the versions, the oldest first: a stable sort, so that for the same
+        // time (or none) the one that comes first in the history goes first
+        let mut oldest_first: Vec<usize> = (0..history.entries.len()).collect();
+        oldest_first.sort_by_key(|&i| history.entries.get(i).and_then(|v| v.times.last_modification));
+
+        let mut remove = max_items.map_or(0, |max| history.entries.len().saturating_sub(max));
+        if let Some(max) = max_size {
+            let sizes: Vec<usize> = oldest_first
+                .iter()
+                .skip(remove)
+                .filter_map(|&i| history.entries.get(i))
+                .map(|version| self.history_version_size(version))
+                .collect();
+            let mut total = sizes.iter().fold(0usize, |sum, size| sum.saturating_add(*size));
+            for size in sizes {
+                if total <= max {
+                    break;
+                }
+                total -= size;
+                remove += 1;
+            }
+        }
+        if remove == 0 {
+            return 0;
+        }
+        let mut removed = vec![false; history.entries.len()];
+        for &i in oldest_first.iter().take(remove) {
+            if let Some(flag) = removed.get_mut(i) {
+                *flag = true;
+            }
+        }
+
+        // what the entry refers to before, to let go of what it no longer uses
+        let attachment_ids = self.entry_attachment_ids(entry_id);
+        let icon_ids = self.entry_icon_ids(entry_id);
+
+        if let Some(history) = self.entries.get_mut(&entry_id).and_then(|e| e.history.as_mut()) {
+            // the versions that are left move towards the front, in the same order
+            let mut index = 0;
+            history.entries.retain(|_| {
+                let keep = !removed.get(index).copied().unwrap_or(false);
+                index += 1;
+                keep
+            });
+        }
+
+        self.sync_attachment_refs(entry_id, attachment_ids);
+        self.sync_icon_refs(entry_id, icon_ids);
+        remove
+    }
+
+    /// Everything a database says about who refers to what is true: each back-reference of an
+    /// attachment or a custom icon points at a version that exists and does refer to it, and each
+    /// version that refers to one is among its back-references.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+    pub(crate) fn assert_refs_consistent(&self) {
+        let version_of = |entry_id: &EntryId, index: &Option<usize>| -> &Entry {
+            let entry = self
+                .entries
+                .get(entry_id)
+                .expect("the entry of a reference exists");
+            match index {
+                None => entry,
+                Some(i) => entry
+                    .history
+                    .as_ref()
+                    .and_then(|h| h.entries.get(*i))
+                    .expect("the history version of a reference exists"),
+            }
+        };
+        for (att_id, attachment) in &self.attachments {
+            assert!(
+                !attachment.entries.is_empty(),
+                "an attachment nothing refers to is kept"
+            );
+            for (entry_id, index) in &attachment.entries {
+                assert!(version_of(entry_id, index)
+                    .attachments
+                    .values()
+                    .any(|a| a == att_id));
+            }
+        }
+        for (icon_id, icon) in &self.custom_icons {
+            for (entry_id, index) in &icon.entries {
+                assert_eq!(version_of(entry_id, index).icon, Some(Icon::Custom(*icon_id)));
+            }
+        }
+        for (entry_id, entry) in &self.entries {
+            let history = entry
+                .history
+                .iter()
+                .flat_map(|h| h.entries.iter().enumerate().map(|(i, v)| (Some(i), v)));
+            for (index, version) in std::iter::once((None, entry)).chain(history) {
+                for att_id in version.attachments.values() {
+                    assert!(self.attachments[att_id].entries.contains(&(*entry_id, index)));
+                }
+                if let Some(Icon::Custom(icon_id)) = version.icon {
+                    assert!(self.custom_icons[&icon_id].entries.contains(&(*entry_id, index)));
+                }
+            }
+        }
+    }
+
     /// True when the attachment IDs are exactly 0..n, as a file stores them.
     #[cfg(feature = "save_kdbx4")]
     pub(crate) fn has_dense_attachment_ids(&self) -> bool {
@@ -238,15 +528,18 @@ impl Database {
         db
     }
 
-    /// Rebuilds each attachment's references from the entries and their
-    /// history as they are now, and removes the attachments that nothing
-    /// refers to any more. Returns how many were removed.
+    /// Rebuilds each attachment's references, and each custom icon's, from the
+    /// entries and their history as they are now, and removes the attachments
+    /// that nothing refers to any more. Returns how many were removed. (A
+    /// custom icon that nothing uses stays.)
     ///
     /// Replacing an entry's history directly (to trim it, say) leaves the
     /// attachments only the dropped versions used in the database, where
     /// saving would still write them, and leaves references to history
-    /// positions that no longer hold the same version. This puts both right.
+    /// positions that no longer hold the same version, of attachments and of
+    /// custom icons. This puts all of that right.
     pub fn remove_unused_attachments(&mut self) -> usize {
+        self.rebuild_icon_refs();
         for attachment in self.attachments.values_mut() {
             attachment.entries.clear();
         }

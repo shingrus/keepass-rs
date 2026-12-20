@@ -100,7 +100,7 @@ pub struct Entry {
     /// Identifier of the group that the Entry was previously contained in
     pub(crate) previous_parent_group: Option<GroupId>,
 
-    /// history of this entry
+    /// history of this entry: its old versions, oldest first
     pub history: Option<History>,
 }
 
@@ -232,7 +232,8 @@ impl EntryRef<'_> {
             .and_then(|id| self.database().group(id))
     }
 
-    /// Gets an [EntryRef] to a historical version of the [Entry], if it exists
+    /// Gets an [EntryRef] to a historical version of the [Entry], if it exists. The history is
+    /// ordered oldest first: index 0 is the oldest version, and the last one the most recent.
     pub fn historical(&self, index: usize) -> Option<EntryRef<'_>> {
         if let Some(h) = &self.history {
             if index < h.entries.len() {
@@ -388,7 +389,14 @@ impl EntryMut<'_> {
     /// [EntryTrack] apply to the entry itself.
     ///
     /// The history version is filed right away, so the attachments it refers to stay in the
-    /// database while the entry changes.
+    /// database while the entry changes. It is appended to the history, which is ordered oldest
+    /// first, as in a file. Then, when the database's [Meta][crate::db::Meta] has
+    /// `history_max_items` or `history_max_size` (0 or more), the oldest versions (by their last
+    /// modification time, wherever they are in the history) are removed until the history is
+    /// within them, with the attachments only they used. The size of a version is, as in
+    /// KeePassXC, the length in bytes of its field names and values, attachment names and data,
+    /// tags, Auto-Type association strings and custom data keys and values (not the URL override
+    /// or the default Auto-Type sequence).
     ///
     /// NOTE: will always operate on the main Entry, not a historical version of it.
     #[allow(clippy::expect_used, clippy::missing_panics_doc)] // entry existence is guaranteed
@@ -400,9 +408,14 @@ impl EntryMut<'_> {
         let historical = entry.clone();
         entry.history.get_or_insert_default().add_entry(historical);
 
-        // every history version moved down one place
+        // the new version is the last one of the history, and refers to what the entry refers to
         let attachment_ids = self.database.entry_attachment_ids(id);
         self.database.sync_attachment_refs(id, attachment_ids);
+        let icon_ids = self.database.entry_icon_ids(id);
+        self.database.sync_icon_refs(id, icon_ids);
+
+        // as KeePass does, drop the oldest versions that go over the limits of the database
+        self.database.enforce_history_limits(id);
 
         EntryTrack {
             database: self.database,

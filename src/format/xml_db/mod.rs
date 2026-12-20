@@ -591,46 +591,9 @@ impl KeePassFile {
         //
         // The XML parser creates CustomIcon values with empty `entries` and `groups` sets
         // because icon data and entry/group data live in separate parts of the XML file.
-        // We perform a single pass here to reconstruct all back-references from the icon
-        // fields that were already set on each entry and group during xml_to_db_handle.
-        let entry_ids: Vec<crate::db::EntryId> = db.entries.keys().copied().collect();
-        for entry_id in entry_ids {
-            // current version
-            if let Some(crate::db::Icon::Custom(icon_id)) =
-                db.entries.get(&entry_id).and_then(|e| e.icon.as_ref())
-            {
-                if let Some(icon) = db.custom_icons.get_mut(icon_id) {
-                    icon.entries.insert((entry_id, None));
-                }
-            }
-
-            // historical versions
-            if let Some(entry) = db.entries.get(&entry_id) {
-                let history_len = entry.history.as_ref().map_or(0, |h| h.entries.len());
-
-                for i in 0..history_len {
-                    #[allow(clippy::indexing_slicing)] // We just checked that the index is in bounds
-                    if let Some(crate::db::Icon::Custom(icon_id)) =
-                        entry.history.as_ref().and_then(|h| h.entries[i].icon.as_ref())
-                    {
-                        if let Some(icon) = db.custom_icons.get_mut(icon_id) {
-                            icon.entries.insert((entry_id, Some(i)));
-                        }
-                    }
-                }
-            }
-        }
-
-        let group_ids: Vec<crate::db::GroupId> = db.groups.keys().copied().collect();
-        for group_id in group_ids {
-            if let Some(crate::db::Icon::Custom(icon_id)) =
-                db.groups.get(&group_id).and_then(|g| g.icon.as_ref())
-            {
-                if let Some(icon) = db.custom_icons.get_mut(icon_id) {
-                    icon.groups.insert(group_id);
-                }
-            }
-        }
+        // They are reconstructed here from the icon fields that were already set on each
+        // entry (its history included) and group during xml_to_db_handle.
+        db.rebuild_icon_refs();
 
         Ok(db)
     }
@@ -1886,6 +1849,61 @@ mod tests {
                 written.as_bytes()
             );
         }
+    }
+
+    /// Versions filed by edit tracking are written oldest first, as KeePass 2 and KeePassXC do,
+    /// and are read in the order of the file. Opening a file, and writing it, do not apply the
+    /// limits of the history: only filing a new version does.
+    #[cfg(feature = "save_kdbx4")]
+    #[test]
+    fn tracked_versions_are_written_and_read_oldest_first_and_not_pruned() {
+        let mut db = crate::Database::new();
+        let id = db
+            .root_mut()
+            .add_entry()
+            .edit(|e| e.set_unprotected("Title", "v0"))
+            .id();
+        for i in 1..=4 {
+            let mut entry = db.entry_mut(id).unwrap();
+            entry.times.last_modification = Some(
+                chrono::DateTime::from_timestamp(1_000 + i, 0)
+                    .unwrap()
+                    .naive_utc(),
+            );
+            entry.edit_tracking(|e| e.set_unprotected("Title", format!("v{}", i)));
+        }
+        // a limit that is below what the history is now
+        db.meta.history_max_items = Some(1);
+        db.meta.history_max_size = Some(1);
+
+        let titles = |db: &crate::Database| -> Vec<String> {
+            db.entry(id)
+                .unwrap()
+                .history
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .map(|v| v.get("Title").unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(titles(&db), ["v0", "v1", "v2", "v3"]);
+
+        let written = String::from_utf8(write_document(&db, &mut *plain_cipher()).unwrap()).unwrap();
+        let start = written.find("<History>").unwrap();
+        let history = &written[start..written.rfind("</History>").unwrap()];
+        let positions: Vec<usize> = ["v0", "v1", "v2", "v3"]
+            .iter()
+            .map(|title| history.find(&format!("<Value>{}</Value>", title)).unwrap())
+            .collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "{:?}", positions);
+        // the entry itself is the one before its history
+        assert!(written[..start].contains("<Value>v4</Value>"));
+
+        let again = parse_with(&written, &OpenLimits::default()).unwrap();
+        assert_eq!(titles(&again), ["v0", "v1", "v2", "v3"]);
+        assert_eq!(again.meta.history_max_items, Some(1));
+        assert_eq!(db, again);
     }
 
     /// Compressed attachments in the XML may not decompress to more than the limit, together
