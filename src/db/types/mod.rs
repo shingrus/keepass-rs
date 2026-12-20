@@ -287,6 +287,34 @@ impl Database {
         self.groups.len()
     }
 
+    /// Get how deeply groups are nested in the database: 1 if there are only the root group, 2 if
+    /// the root group has a subgroup, and so on
+    ///
+    /// Opening and saving a database refuse a nesting deeper than
+    /// [`OpenLimits::max_group_depth`](crate::limits::OpenLimits::max_group_depth).
+    pub fn max_group_depth(&self) -> usize {
+        // walk the tree with a stack of our own: the nesting is the thing that must not be
+        // followed by recursion
+        let mut deepest = 0;
+        let mut stack = vec![(self.root, 1usize)];
+        let mut visited = 0usize;
+
+        while let Some((id, depth)) = stack.pop() {
+            // a tree has no more levels than groups: this stops a malformed one from looping
+            visited += 1;
+            if visited > self.groups.len() {
+                break;
+            }
+
+            deepest = deepest.max(depth);
+            if let Some(group) = self.groups.get(&id) {
+                stack.extend(group.groups.iter().map(|child| (*child, depth + 1)));
+            }
+        }
+
+        deepest
+    }
+
     /// Iterate over all attachments with immutable access.
     pub fn iter_all_attachments(&self) -> impl Iterator<Item = AttachmentRef<'_>> + '_ {
         self.attachments

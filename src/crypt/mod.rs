@@ -82,4 +82,11 @@ pub enum CryptographyError {
     /// Errors related to the Argon2 key derivation function
     #[error(transparent)]
     Argon2(#[from] argon2::Error),
+
+    /// A parameter of the key derivation function is more than the implementation can use
+    #[error("{parameter} is out of the range that can be used")]
+    KdfParameterOutOfRange {
+        /// The parameter that is out of range
+        parameter: &'static str,
+    },
 }

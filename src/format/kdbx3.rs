@@ -4,6 +4,7 @@ use crate::{
     db::{Database, DatabaseFormatError, DatabaseOpenError},
     format::{get_range, DatabaseVersion},
     key::{DatabaseKey, DatabaseKeyError},
+    limits::OpenLimits,
 };
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -186,6 +187,14 @@ fn parse_outer_header(data: &[u8]) -> Result<KDBX3Header, Kdbx3OuterHeaderError>
     })
 }
 
+/// The key derivation parameters in the outer header of a KDBX3 file, without verifying anything
+pub(crate) fn kdbx3_kdf_config(data: &[u8]) -> Result<KdfConfig, DatabaseOpenError> {
+    let header = parse_outer_header(data)
+        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::OuterHeader(e))))?;
+
+    Ok(header.kdf_config)
+}
+
 /// Errors related to parsing the outer header of a KDBX3 database
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -229,12 +238,16 @@ pub enum Kdbx3OuterHeaderError {
 }
 
 /// Open, decrypt and parse a KeePass database from a source and a password
-pub(crate) fn parse_kdbx3(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
-    let (config, mut inner_decryptor, xml) = decrypt_kdbx3(data, db_key)?;
+pub(crate) fn parse_kdbx3(
+    data: &[u8],
+    db_key: &DatabaseKey,
+    limits: &OpenLimits,
+) -> Result<Database, DatabaseOpenError> {
+    let (config, mut inner_decryptor, xml) = decrypt_kdbx3(data, db_key, limits)?;
 
     // Parse XML data blocks
-    let mut db = crate::format::xml_db::parse_xml(&xml, &[], &mut *inner_decryptor)
-        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::Xml(e))))?;
+    let mut db = crate::format::xml_db::parse_xml(&xml, &[], &mut *inner_decryptor, limits)
+        .map_err(|e| e.into_open_error(|e| DatabaseFormatError::Kdbx3(Kdbx3OpenError::Xml(e))))?;
 
     db.config = config;
 
@@ -292,10 +305,14 @@ fn decrypt_payload(
 pub(crate) fn decrypt_kdbx3(
     data: &[u8],
     db_key: &DatabaseKey,
+    limits: &OpenLimits,
 ) -> Result<(DatabaseConfig, Box<dyn Cipher>, Vec<u8>), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
     let header = parse_outer_header(data)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(Kdbx3OpenError::OuterHeader(e))))?;
+
+    // Nothing in a KDBX 3 file is checked before the key derivation: look at what it costs first.
+    limits.kdf.check_for_open(&header.kdf_config)?;
 
     let inner_decryptor = header.inner_cipher.get_cipher(&header.protected_stream_key)?;
 
@@ -380,13 +397,13 @@ pub(crate) fn decrypt_kdbx3(
         }
 
         // Decompress block_buffer_compressed
-        buf.append(&mut block_buffer_compressed.to_vec());
+        buf.extend_from_slice(block_buffer_compressed);
 
         pos += 40 + block_size;
         block_index += 1;
     }
 
-    let xml = compression.decompress(&buf)?;
+    let xml = compression.decompress(&buf, limits.max_decompressed_size)?;
 
     Ok((config, inner_decryptor, xml))
 }
@@ -528,7 +545,7 @@ mod tests {
         let content = b"<KeePassFile>some xml content of arbitrary length</KeePassFile>";
         for outer in outer_ciphers() {
             let file = build(&outer, content);
-            let (config, _, xml) = decrypt_kdbx3(&file, &key()).unwrap();
+            let (config, _, xml) = decrypt_kdbx3(&file, &key(), &OpenLimits::default()).unwrap();
             assert_eq!(config.outer_cipher_config, outer);
             assert_eq!(xml, content, "{:?}", outer);
         }
@@ -540,7 +557,7 @@ mod tests {
             let file = build(&outer, b"content");
             for i in 0..50 {
                 let wrong = DatabaseKey::new().with_password(&format!("wrong {}", i));
-                match decrypt_kdbx3(&file, &wrong).map(|_| ()) {
+                match decrypt_kdbx3(&file, &wrong, &OpenLimits::default()).map(|_| ()) {
                     Err(e) if is_key_error(&e) => {}
                     other => panic!(
                         "{:?} password {}: expected IncorrectKey, got {:?}",
@@ -583,7 +600,7 @@ mod tests {
             }
 
             for (what, data) in damaged {
-                match decrypt_kdbx3(&data, &key()) {
+                match decrypt_kdbx3(&data, &key(), &OpenLimits::default()) {
                     Ok(_) => panic!("{:?} {}: damaged file opened", outer, what),
                     Err(e) if is_key_error(&e) => panic!("{:?} {}: reported as wrong key", outer, what),
                     Err(_) => {}
@@ -604,7 +621,7 @@ mod tests {
             // (CBC), which makes the padding invalid regardless of the cipher.
             let n = file.len();
             file[n - 17] ^= 0x01;
-            let res = decrypt_kdbx3(&file, &key()).map(|_| ());
+            let res = decrypt_kdbx3(&file, &key(), &OpenLimits::default()).map(|_| ());
             assert!(
                 matches!(
                     res,
@@ -624,7 +641,7 @@ mod tests {
         for outer in outer_ciphers() {
             for bad in [&[][..], &[0x5A][..], &STREAM_START[..31], &[0x5A; 33][..]] {
                 let file = build_with_stream_start_field(&outer, b"content", bad);
-                let res = decrypt_kdbx3(&file, &key()).map(|_| ());
+                let res = decrypt_kdbx3(&file, &key(), &OpenLimits::default()).map(|_| ());
                 match res {
                     Err(DatabaseOpenError::Format(DatabaseFormatError::Kdbx3(
                         Kdbx3OpenError::OuterHeader(Kdbx3OuterHeaderError::InvalidFieldLength {
@@ -644,7 +661,7 @@ mod tests {
                 let wrong = DatabaseKey::new().with_password("wrong");
                 assert!(
                     matches!(
-                        decrypt_kdbx3(&file, &wrong).map(|_| ()),
+                        decrypt_kdbx3(&file, &wrong, &OpenLimits::default()).map(|_| ()),
                         Err(DatabaseOpenError::Format(_))
                     ),
                     "{:?} {}",
@@ -782,7 +799,7 @@ mod tests {
             file.truncate(header_len);
             file.extend_from_slice(&encrypted);
 
-            let res = decrypt_kdbx3(&file, &key()).map(|_| ());
+            let res = decrypt_kdbx3(&file, &key(), &OpenLimits::default()).map(|_| ());
             assert!(
                 matches!(res, Err(DatabaseOpenError::UnexpectedEof)),
                 "{:?}: unexpected result {:?}",

@@ -21,16 +21,21 @@ use crate::{
         DatabaseVersion,
     },
     key::{DatabaseKey, DatabaseKeyError},
+    limits::OpenLimits,
 };
 
 use super::KDBX4InnerHeader;
 
 /// Open, decrypt and parse a KeePass database from a source and key elements
-pub(crate) fn parse_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
-    let (config, header_attachments, mut inner_decryptor, xml) = decrypt_kdbx4(data, db_key)?;
+pub(crate) fn parse_kdbx4(
+    data: &[u8],
+    db_key: &DatabaseKey,
+    limits: &OpenLimits,
+) -> Result<Database, DatabaseOpenError> {
+    let (config, header_attachments, mut inner_decryptor, xml) = decrypt_kdbx4(data, db_key, limits)?;
 
-    let mut db = crate::format::xml_db::parse_xml(&xml, &header_attachments, &mut *inner_decryptor)
-        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))?;
+    let mut db = crate::format::xml_db::parse_xml(&xml, &header_attachments, &mut *inner_decryptor, limits)
+        .map_err(|e| e.into_open_error(|e| DatabaseFormatError::Kdbx4(Kdbx4OpenError::Xml(e))))?;
 
     db.config = config;
 
@@ -42,6 +47,7 @@ pub(crate) fn parse_kdbx4(data: &[u8], db_key: &DatabaseKey) -> Result<Database,
 pub(crate) fn decrypt_kdbx4(
     data: &[u8],
     db_key: &DatabaseKey,
+    limits: &OpenLimits,
 ) -> Result<(DatabaseConfig, Vec<Value<Vec<u8>>>, Box<dyn Cipher>, Vec<u8>), DatabaseOpenError> {
     let version = DatabaseVersion::parse(data)?;
 
@@ -71,6 +77,10 @@ pub(crate) fn decrypt_kdbx4(
             Kdbx4OpenError::HeaderHashMismatch,
         )));
     }
+
+    // The header hash is not keyed: anyone can make a file with a header that passes it. Check
+    // what the key derivation would cost before anything is derived or allocated for it.
+    limits.kdf.check_for_open(&outer_header.kdf_config)?;
 
     #[cfg(feature = "challenge_response")]
     let db_key = db_key.clone().perform_challenge(&outer_header.kdf_seed)?;
@@ -115,16 +125,16 @@ pub(crate) fn decrypt_kdbx4(
     let payload = outer_header
         .compression_config
         .get_compression()
-        .decompress(&payload_compressed)?;
+        .decompress(&payload_compressed, limits.max_decompressed_size)?;
 
     // KDBX4 has inner header, too - parse it
     let (header_attachments, inner_header, body_start) = parse_inner_header(&payload)
         .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::InnerHeader(e))))?;
 
     // after inner header is one XML document
-    let xml = payload
-        .get(body_start..)
-        .ok_or(DatabaseOpenError::UnexpectedEof)?;
+    if body_start > payload.len() {
+        return Err(DatabaseOpenError::UnexpectedEof);
+    }
 
     // initialize the inner decryptor
     let inner_decryptor = inner_header
@@ -140,7 +150,19 @@ pub(crate) fn decrypt_kdbx4(
         public_custom_data: outer_header.public_custom_data,
     };
 
-    Ok((config, header_attachments, inner_decryptor, xml.to_vec()))
+    // the XML is the rest of the payload: drop the inner header instead of copying the document
+    let mut xml = payload;
+    xml.drain(..body_start);
+
+    Ok((config, header_attachments, inner_decryptor, xml))
+}
+
+/// The key derivation parameters in the outer header of a KDBX4 file, without verifying anything
+pub(crate) fn kdbx4_kdf_config(data: &[u8]) -> Result<KdfConfig, DatabaseOpenError> {
+    let (outer_header, _) = parse_outer_header(data)
+        .map_err(|e| DatabaseOpenError::Format(DatabaseFormatError::Kdbx4(Kdbx4OpenError::OuterHeader(e))))?;
+
+    Ok(outer_header.kdf_config)
 }
 
 fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), Kdbx4OuterHeaderError> {

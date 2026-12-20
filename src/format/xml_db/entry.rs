@@ -11,7 +11,7 @@ use crate::crypt::ciphers::Cipher;
 use crate::format::xml_db::tags::join_tags;
 use crate::{
     crypt::CryptographyError,
-    db::{AttachmentId, Color, EntryId, EntryMut, GroupId},
+    db::{AttachmentId, Color, EntryMut, GroupId},
     format::xml_db::{
         custom_serde::{cs_bool, cs_opt_bool, cs_opt_fromstr, cs_opt_string},
         meta::CustomData,
@@ -128,21 +128,19 @@ impl Entry {
         target.autotype = self.auto_type.map(|at| at.into());
 
         if let Some(h) = self.history {
-            // The historical versions live inside this entry, whatever UUID they carry in the file
-            // (a file can give them another one, or the one of another entry).
+            // The historical versions live inside this entry. They have its UUID, whatever UUID
+            // they carry in the file (a file can give them another one, or the one of another
+            // entry): KeePassXC does the same when it is not in strict mode.
             let entry_id = target.id();
 
             target.history = Some(crate::db::History { entries: Vec::new() });
 
             for (i, mut e) in h.entries.into_iter().enumerate() {
-                let id = EntryId::from_uuid(e.uuid.0);
+                // history entries cannot have their own history: ignore the versions in it, and
+                // do not keep an empty history either, which would be saved as `<History/>`
+                e.history = None;
 
-                // history entries cannot have their own history: ignore the versions in it
-                if let Some(nested) = e.history.as_mut() {
-                    nested.entries.clear();
-                }
-
-                let mut he = crate::db::Entry::with_id(id, target.parent);
+                let mut he = crate::db::Entry::with_id(entry_id, target.parent);
                 he.history = None; // history entries cannot have their own history
 
                 if let Some(h) = target.history.as_mut() {

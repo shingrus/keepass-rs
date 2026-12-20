@@ -61,10 +61,23 @@ pub(crate) fn unprotect_xml(
 }
 
 /// Whether an element has the attribute `Protected="True"`, read as `cs_bool` does.
+///
+/// The attribute is matched by its local name, as `quick_xml`'s serde matches it when the value is
+/// read afterwards: `kp:Protected="True"` is the same attribute. If it were not seen here, the
+/// value would not be decrypted but still be read as protected.
 fn is_protected(element: &quick_xml::events::BytesStart<'_>) -> Result<bool, ParseXmlError> {
-    let attribute = element
-        .try_get_attribute("Protected")
-        .map_err(|e| quick_xml::DeError::from(quick_xml::Error::from(e)))?;
+    for attribute in element.attributes().with_checks(false) {
+        let attribute = attribute.map_err(|e| quick_xml::DeError::from(quick_xml::Error::from(e)))?;
 
-    Ok(attribute.is_some_and(|a| a.value.eq_ignore_ascii_case("true") || &*a.value == "1"))
+        // `xmlns:Protected="..."` and `xml:Protected` are not `Protected`
+        if attribute.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        let (local, prefix) = attribute.key.decompose();
+        if local.into_inner() == "Protected" && !prefix.is_some_and(|prefix| prefix.is_xml()) {
+            return Ok(attribute.value.eq_ignore_ascii_case("true") || &*attribute.value == "1");
+        }
+    }
+
+    Ok(false)
 }

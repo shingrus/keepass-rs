@@ -10,13 +10,12 @@
 //!
 //! # Key derivation cost
 //!
-//! The library does not cap the cost parameters of the key derivation function (AES rounds,
-//! Argon2 memory, iterations and parallelism) that it reads from a file. A mutation that makes
-//! one of them huge would make this test hang or allocate gigabytes, so such a mutation is
-//! skipped: `kdf_cost_ok` looks at the *mutated* file the same way the library does and rejects
-//! it when the parameters exceed the limits below (a few times what the fixtures use). Nothing
-//! else is protected: every other byte, including all length fields around the KDF parameters,
-//! is mutated as usual.
+//! A mutation can make the key derivation parameters (AES rounds, Argon2 memory, iterations and
+//! parallelism) huge. The library refuses such a file before it derives anything, with
+//! `DatabaseOpenError::KdfTooExpensive`, as long as the parameters are over the limits it is
+//! given. So this test opens every mutation with tight `KdfLimits` (a few times what the fixtures
+//! use) and no mutation is skipped: the ones that ask for too much exercise the limit check, the
+//! others the parsers behind it.
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::indexing_slicing, clippy::unwrap_used)]
 
@@ -25,18 +24,22 @@ use std::fmt::Write as _;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use keepass::{Database, DatabaseKey};
+use keepass::{db::DatabaseOpenError, limits::KdfLimits, limits::OpenLimits, Database, DatabaseKey};
 
 const RESOURCES: &str = "tests/resources/";
 
-/// The most AES rounds a mutated file may ask for (the fixtures use at most 6000)
-const MAX_AES_ROUNDS: u64 = 10_000;
-/// The most Argon2 memory, in bytes, a mutated file may ask for (the fixtures use 1 MiB)
-const MAX_ARGON2_MEMORY: u64 = 4 * 1024 * 1024;
-/// The most Argon2 iterations a mutated file may ask for (the fixtures use 1)
-const MAX_ARGON2_ITERATIONS: u64 = 4;
-/// The most Argon2 lanes a mutated file may ask for (the fixtures use 2)
-const MAX_ARGON2_PARALLELISM: u32 = 8;
+/// The limits that every mutation is opened with: a few times what the fixtures use (AES-KDF
+/// rounds: at most 6000, Argon2: 1 MiB, 1 iteration, 2 lanes)
+fn test_limits() -> OpenLimits {
+    OpenLimits::default().with_kdf(
+        KdfLimits::default()
+            .with_max_aes_rounds(10_000)
+            .with_max_argon2_memory(4 * 1024 * 1024)
+            .with_max_argon2_parallelism(8)
+            // 4 MiB for 4 passes
+            .with_max_argon2_work(4 * 1024 * 4),
+    )
+}
 
 const SEED: u64 = 0x5eed_0f_ca11_ab1e;
 
@@ -167,10 +170,6 @@ impl Fixture {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// KDF cost guard
-// ---------------------------------------------------------------------------------------------
-
 fn u16_at(d: &[u8], pos: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
         d.get(pos..pos.checked_add(2)?)?.try_into().ok()?,
@@ -181,109 +180,6 @@ fn u32_at(d: &[u8], pos: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
         d.get(pos..pos.checked_add(4)?)?.try_into().ok()?,
     ))
-}
-
-fn u64_at(d: &[u8], pos: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(
-        d.get(pos..pos.checked_add(8)?)?.try_into().ok()?,
-    ))
-}
-
-/// The key derivation parameters of a (mutated) file, read the way the library reads them
-#[derive(Default, Debug)]
-struct KdfParams {
-    aes_rounds: Option<u64>,
-    argon2_memory: Option<u64>,
-    argon2_iterations: Option<u64>,
-    argon2_parallelism: Option<u32>,
-}
-
-/// The `(offset, length)` of the value for each key of a variant dictionary, last one wins
-fn variant_dictionary_values(vd: &[u8]) -> Vec<(String, usize, usize)> {
-    let mut out: Vec<(String, usize, usize)> = Vec::new();
-    if vd.len() < 2 {
-        return out;
-    }
-    let mut pos = 2;
-    // the same loop condition as the library
-    while pos + 9 < vd.len() {
-        pos += 1; // value type
-        let Some(key_len) = u32_at(vd, pos) else { break };
-        pos += 4;
-        let Some(key) = vd.get(pos..pos.saturating_add(key_len as usize)) else {
-            break;
-        };
-        let key = String::from_utf8_lossy(key).to_string();
-        pos += key_len as usize;
-        let Some(value_len) = u32_at(vd, pos) else { break };
-        pos += 4;
-        if vd.get(pos..pos.saturating_add(value_len as usize)).is_none() {
-            break;
-        }
-        out.retain(|(k, _, _)| *k != key);
-        out.push((key, pos, value_len as usize));
-        pos += value_len as usize;
-    }
-    out
-}
-
-fn kdf_params(data: &[u8]) -> KdfParams {
-    let mut params = KdfParams::default();
-    let Some(magic) = u32_at(data, 4) else {
-        return params;
-    };
-
-    match magic {
-        // KDB: u32 transform rounds at a fixed offset
-        0xb54b_fb65 => params.aes_rounds = u32_at(data, 120).map(u64::from),
-        0xb54b_fb67 => {
-            let major = u16_at(data, 10).unwrap_or(0);
-            let mut pos = 12;
-            while let Some(&entry_type) = data.get(pos) {
-                let (len, header) = if major == 3 {
-                    (u16_at(data, pos + 1).map(usize::from), 3)
-                } else {
-                    (u32_at(data, pos + 1).map(|v| v as usize), 5)
-                };
-                let Some(len) = len else { break };
-                let Some(buf) = data.get(pos + header..(pos + header).saturating_add(len)) else {
-                    break;
-                };
-                pos += header + len;
-                match entry_type {
-                    0 => break,
-                    // KDBX 3: transform rounds
-                    6 if major == 3 => params.aes_rounds = u64_at(buf, 0).filter(|_| buf.len() == 8),
-                    // KDBX 4: KDF parameters
-                    11 if major != 3 => {
-                        params = KdfParams::default();
-                        for (key, off, len) in variant_dictionary_values(buf) {
-                            let value = &buf[off..off + len];
-                            match key.as_str() {
-                                "R" => params.aes_rounds = u64_at(value, 0).filter(|_| len == 8),
-                                "M" => params.argon2_memory = u64_at(value, 0).filter(|_| len == 8),
-                                "I" => params.argon2_iterations = u64_at(value, 0).filter(|_| len == 8),
-                                "P" => params.argon2_parallelism = u32_at(value, 0).filter(|_| len == 4),
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-    params
-}
-
-/// Whether opening the file runs a key derivation that is cheap enough for a test
-fn kdf_cost_ok(data: &[u8]) -> bool {
-    let p = kdf_params(data);
-    p.aes_rounds.is_none_or(|v| v <= MAX_AES_ROUNDS)
-        && p.argon2_memory.is_none_or(|v| v <= MAX_ARGON2_MEMORY)
-        && p.argon2_iterations.is_none_or(|v| v <= MAX_ARGON2_ITERATIONS)
-        && p.argon2_parallelism.is_none_or(|v| v <= MAX_ARGON2_PARALLELISM)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -471,36 +367,57 @@ fn catch<R>(f: impl FnOnce() -> R) -> Result<R, Box<dyn std::any::Any + Send>> {
     result
 }
 
-/// Open `data` with the keys and ask for its version. Returns a description of every panic.
-fn try_open(data: &[u8], keys: &[(&str, DatabaseKey)]) -> Vec<String> {
-    let mut panics = Vec::new();
+/// What opening a mutation did
+#[derive(Default)]
+struct Opened {
+    /// a description of every panic
+    panics: Vec<String>,
+    /// how many times the library refused the file for the cost of its key derivation
+    refused_for_kdf_cost: usize,
+}
+
+/// Open `data` with the keys, within the test limits, and ask for its version.
+fn try_open(data: &[u8], keys: &[(&str, DatabaseKey)]) -> Opened {
+    let mut opened = Opened::default();
+    let limits = test_limits();
 
     if let Err(e) = catch(|| {
         let _ = Database::get_version(&mut &data[..]);
     }) {
-        panics.push(format!("get_version panicked: {}", panic_message(&*e)));
+        opened
+            .panics
+            .push(format!("get_version panicked: {}", panic_message(&*e)));
+    }
+
+    // the key derivation parameters can be read without deriving anything
+    if let Err(e) = catch(|| {
+        let _ = Database::get_kdf_config(data);
+    }) {
+        opened
+            .panics
+            .push(format!("get_kdf_config panicked: {}", panic_message(&*e)));
     }
 
     for (which, key) in keys {
         let key = key.clone();
-        if let Err(e) = catch(|| {
-            let _ = Database::parse(data, key);
-        }) {
-            panics.push(format!(
+        match catch(|| Database::parse_with_limits(data, key, &limits).map(|_| ())) {
+            Ok(Err(DatabaseOpenError::KdfTooExpensive { .. })) => opened.refused_for_kdf_cost += 1,
+            Ok(_) => {}
+            Err(e) => opened.panics.push(format!(
                 "parse with {} key panicked: {}",
                 which,
                 panic_message(&*e)
-            ));
+            )),
         }
     }
 
-    panics
+    opened
 }
 
 #[derive(Default)]
 struct Stats {
     run: usize,
-    skipped_kdf_cost: usize,
+    refused_for_kdf_cost: usize,
 }
 
 fn run_mutation(
@@ -513,12 +430,10 @@ fn run_mutation(
     stats: &mut Stats,
     failures: &mut Vec<String>,
 ) {
-    if !kdf_cost_ok(data) {
-        stats.skipped_kdf_cost += 1;
-        return;
-    }
     stats.run += 1;
-    for panic in try_open(data, keys) {
+    let opened = try_open(data, keys);
+    stats.refused_for_kdf_cost += opened.refused_for_kdf_cost;
+    for panic in opened.panics {
         failures.push(format!(
             "{} [seed {:#x}, mutation {}]: {}: {}",
             fixture.name,
@@ -536,9 +451,10 @@ fn mutate_fixture(fixture: &Fixture, fixture_index: usize, failures: &mut Vec<St
 
     // sanity: the unmodified file opens with the right key and is refused with the wrong one,
     // otherwise the mutations below would test nothing
-    Database::parse(&original, fixture.right_key()).expect("the unmodified fixture opens");
+    Database::parse_with_limits(&original, fixture.right_key(), &test_limits())
+        .expect("the unmodified fixture opens within the test limits");
     assert!(
-        Database::parse(&original, fixture.wrong_key()).is_err(),
+        Database::parse_with_limits(&original, fixture.wrong_key(), &test_limits()).is_err(),
         "{}: the wrong key opened the fixture",
         fixture.name
     );
@@ -617,27 +533,26 @@ fn mutated_fixtures_never_panic() {
         let started = std::time::Instant::now();
         let stats = mutate_fixture(fixture, i, &mut failures);
         println!(
-            "{}: {} mutations opened, {} skipped for key derivation cost, {:.1?}",
+            "{}: {} mutations opened, {} openings refused for key derivation cost, {:.1?}",
             fixture.name,
             stats.run,
-            stats.skipped_kdf_cost,
+            stats.refused_for_kdf_cost,
             started.elapsed()
         );
         total.run += stats.run;
-        total.skipped_kdf_cost += stats.skipped_kdf_cost;
+        total.refused_for_kdf_cost += stats.refused_for_kdf_cost;
     }
 
     println!(
-        "total: {} mutations opened, {} skipped for key derivation cost",
-        total.run, total.skipped_kdf_cost
+        "total: {} mutations opened, {} openings refused for key derivation cost",
+        total.run, total.refused_for_kdf_cost
     );
 
-    // skipping must stay the exception, or the test would not test much
+    // the mutations do hit the limit check (a length field set to the maximum, a byte flipped in
+    // the middle of a number), or this would not test it
     assert!(
-        total.skipped_kdf_cost * 10 < total.run,
-        "too many mutations skipped: {} of {}",
-        total.skipped_kdf_cost,
-        total.run + total.skipped_kdf_cost
+        total.refused_for_kdf_cost > 0,
+        "no mutation asked for a key derivation over the limits"
     );
 
     // the same panic is reported once per fixture and message, with the first mutation that hit it
@@ -709,7 +624,7 @@ fn mutated_key_files_never_panic() {
                 for password in [None, Some("foobar"), Some("demopass")] {
                     let key = make_key(password, Some(keyfile_bytes));
                     if let Err(e) = catch(|| {
-                        let _ = Database::parse(&db_bytes, key);
+                        let _ = Database::parse_with_limits(&db_bytes, key, &test_limits());
                     }) {
                         failures.push(format!(
                             "key file {} ({}) with password {:?} on {}: {}",
@@ -757,11 +672,8 @@ fn garbage_never_panics() {
             let n = sig.len().min(data.len());
             data[..n].copy_from_slice(&sig[..n]);
         }
-        if !kdf_cost_ok(&data) {
-            continue;
-        }
         let keys = [("right", make_key(Some("demopass"), None))];
-        for panic in try_open(&data, &keys) {
+        for panic in try_open(&data, &keys).panics {
             failures.push(format!(
                 "random input #{} ({} bytes {:02x?}): {}",
                 i,

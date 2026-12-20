@@ -5,13 +5,12 @@ use serde::{Deserialize, Serialize};
 use base64::{engine::general_purpose as base64_engine, Engine as _};
 
 use crate::{
-    compression::Compression,
     db::Color,
     format::xml_db::{
         custom_serde::{cs_base64, cs_opt_bool, cs_opt_fromstr, cs_opt_string},
         entry::UnprotectError,
-        timestamp::Timestamp,
-        UUID,
+        timestamp::{cs_opt_timestamp, deserialize_opt_empty_is_baseline, Timestamp},
+        ParseXmlError, UUID,
     },
 };
 
@@ -24,13 +23,13 @@ pub struct Meta {
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     database_name: Option<String>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_timestamp", skip_serializing_if = "Option::is_none")]
     database_name_changed: Option<Timestamp>,
 
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     database_description: Option<String>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_timestamp", skip_serializing_if = "Option::is_none")]
     database_description_changed: Option<Timestamp>,
 
     #[serde(
@@ -43,7 +42,7 @@ pub struct Meta {
 
     #[serde(
         default,
-        with = "cs_opt_string",
+        with = "cs_opt_timestamp",
         rename = "DefaultUserNameChanged",
         skip_serializing_if = "Option::is_none"
     )]
@@ -55,7 +54,7 @@ pub struct Meta {
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     color: Option<Color>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_timestamp", skip_serializing_if = "Option::is_none")]
     master_key_changed: Option<Timestamp>,
 
     #[serde(default, with = "cs_opt_fromstr", skip_serializing_if = "Option::is_none")]
@@ -81,13 +80,13 @@ pub struct Meta {
     )]
     recycle_bin_uuid: Option<UUID>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_timestamp", skip_serializing_if = "Option::is_none")]
     recycle_bin_changed: Option<Timestamp>,
 
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
     entry_templates_group: Option<UUID>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_timestamp", skip_serializing_if = "Option::is_none")]
     entry_templates_group_changed: Option<Timestamp>,
 
     #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
@@ -102,7 +101,7 @@ pub struct Meta {
     #[serde(default, with = "cs_opt_fromstr", skip_serializing_if = "Option::is_none")]
     history_max_size: Option<isize>,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_timestamp", skip_serializing_if = "Option::is_none")]
     settings_changed: Option<Timestamp>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,13 +213,29 @@ pub struct Binary {
 }
 
 impl Binary {
-    pub(crate) fn xml_to_db(self) -> Result<crate::db::Value<Vec<u8>>, UnprotectError> {
-        let mut data = base64_engine::STANDARD.decode(self.value)?;
+    /// Convert to the database representation. A compressed binary may decompress to at most
+    /// `decompression_budget` bytes, which is reduced by what it decompresses to.
+    pub(crate) fn xml_to_db(
+        self,
+        decompression_budget: &mut u64,
+    ) -> Result<crate::db::Value<Vec<u8>>, ParseXmlError> {
+        use crate::compression::{Compression, DecompressError};
+
+        let mut data = base64_engine::STANDARD
+            .decode(self.value)
+            .map_err(UnprotectError::from)?;
         let protected = self.protected.unwrap_or(false);
 
         // A self-closing element carries no gzip stream even when marked Compressed.
         if self.compressed.unwrap_or(false) && !data.is_empty() {
-            data = crate::compression::GZipCompression.decompress(&data)?;
+            data = match crate::compression::GZipCompression.decompress(&data, *decompression_budget) {
+                Ok(data) => data,
+                Err(DecompressError::TooLarge { limit }) => {
+                    return Err(ParseXmlError::DecompressedTooLarge { limit })
+                }
+                Err(DecompressError::Io(e)) => return Err(UnprotectError::from(e).into()),
+            };
+            *decompression_budget = decompression_budget.saturating_sub(data.len() as u64);
         }
 
         let data = if protected {
@@ -337,7 +352,7 @@ struct CustomDataItem {
     key: String,
     value: CustomDataValue,
 
-    #[serde(default, with = "cs_opt_string", skip_serializing_if = "Option::is_none")]
+    #[serde(default, with = "cs_opt_timestamp", skip_serializing_if = "Option::is_none")]
     last_modification_time: Option<Timestamp>,
 }
 
@@ -454,7 +469,11 @@ pub struct Icon {
     #[serde(default, with = "cs_opt_string")]
     pub name: Option<String>,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_empty_is_baseline",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_modification_time: Option<Timestamp>,
 
     #[serde(with = "cs_base64")]

@@ -7,11 +7,13 @@ pub(crate) mod crypt;
 pub mod db;
 pub mod error;
 pub(crate) mod format;
+pub mod limits;
 
 mod key;
 
 pub use self::db::Database;
 pub use self::format::DatabaseVersion;
+pub use self::limits::{KdfLimits, OpenLimits};
 
 /// Current database format version supported for saving.
 pub const CURRENT_TARGET_DATABASE_VERSION: DatabaseVersion =

@@ -1,21 +1,23 @@
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "save_kdbx4")]
-use crate::crypt::{ciphers::Cipher, CryptographyError};
-#[cfg(feature = "save_kdbx4")]
 use crate::format::xml_db::tags::join_tags;
 use crate::{
-    db::{EntryId, GroupId},
+    db::GroupId,
     format::xml_db::{
         custom_serde::{cs_opt_bool, cs_opt_fromstr, cs_opt_string},
-        entry::{Entry, UnprotectError},
         tags::split_tags,
         times::Times,
         UUID,
     },
 };
+
+/// The fields of a `<Group>` element, without the groups and entries in it
+///
+/// Groups nest to any depth that a file chooses, and deserializing or serializing them
+/// recursively would use stack for every level: the groups and entries of a group are read and
+/// written one by one instead (see [`crate::format::xml_db`]), and this type only holds what a
+/// group has itself.
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -63,26 +65,17 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_data: Option<crate::format::xml_db::meta::CustomData>,
 
-    #[serde(default, rename = "$value")]
-    pub children: Vec<GroupOrEntry>,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_parent_group: Option<UUID>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub enum GroupOrEntry {
-    Group(Group),
-    Entry(Entry),
-}
-
 impl Group {
-    pub(crate) fn xml_to_db_handle(
+    /// Set the fields of a group in the database from the fields of the group in the XML
+    pub(crate) fn xml_to_db_header(
         self,
-        mut target: crate::db::GroupMut<'_>,
-        attachments: &HashMap<crate::db::AttachmentId, crate::db::Attachment>,
-        custom_icons: &HashMap<crate::db::CustomIconId, crate::db::CustomIcon>,
-    ) -> Result<(), UnprotectError> {
+        target: &mut crate::db::GroupMut<'_>,
+        custom_icons: &std::collections::HashMap<crate::db::CustomIconId, crate::db::CustomIcon>,
+    ) {
         target.name = self.name;
         target.notes = self.notes;
         target.tags = self.tags.as_deref().map(split_tags).unwrap_or_default();
@@ -104,45 +97,21 @@ impl Group {
         target.default_autotype_sequence = self.default_auto_type_sequence;
         target.enable_autotype = self.enable_auto_type;
         target.enable_searching = self.enable_searching;
-        target.last_top_visible_entry = self.last_top_visible_entry.map(|u| EntryId::from_uuid(u.0));
+        target.last_top_visible_entry = self
+            .last_top_visible_entry
+            .map(|u| crate::db::EntryId::from_uuid(u.0));
 
         if let Some(cd) = self.custom_data {
             target.custom_data = cd.into();
         }
 
         target.previous_parent_group = self.previous_parent_group.map(|g| GroupId::from_uuid(g.0));
-
-        for child in self.children {
-            match child {
-                GroupOrEntry::Group(g) => {
-                    let new_group = target.add_group_with_id(GroupId::from_uuid(g.uuid.0))?;
-                    g.xml_to_db_handle(new_group, attachments, custom_icons)?;
-                }
-                GroupOrEntry::Entry(e) => {
-                    let new_entry = target.add_entry_with_id(EntryId::from_uuid(e.uuid.0))?;
-                    e.xml_to_db_handle(new_entry, attachments, custom_icons)?;
-                }
-            }
-        }
-
-        Ok(())
     }
 
+    /// The fields of a group in the database as they are written to the XML, not including the
+    /// groups and entries in it
     #[cfg(feature = "save_kdbx4")]
-    pub(crate) fn db_to_xml(
-        source: crate::db::GroupRef<'_>,
-        inner_cipher: &mut dyn Cipher,
-    ) -> Result<Self, CryptographyError> {
-        let mut children = Vec::new();
-
-        for g in source.groups() {
-            children.push(GroupOrEntry::Group(Group::db_to_xml(g, inner_cipher)?));
-        }
-
-        for e in source.entries() {
-            children.push(GroupOrEntry::Entry(Entry::db_to_xml(e, inner_cipher)?));
-        }
-
+    pub(crate) fn db_to_xml_header(source: &crate::db::GroupRef<'_>) -> Self {
         let custom_data: Option<crate::format::xml_db::meta::CustomData> = if source.custom_data.is_empty() {
             None
         } else {
@@ -155,7 +124,7 @@ impl Group {
             _ => (None, None),
         };
 
-        Ok(Group {
+        Group {
             uuid: UUID(source.id().uuid()),
             name: source.name.clone(),
             notes: source.notes.clone(),
@@ -169,9 +138,8 @@ impl Group {
             enable_searching: source.enable_searching,
             last_top_visible_entry: source.last_top_visible_entry.map(|eid| UUID(eid.uuid())),
             custom_data,
-            children,
             previous_parent_group: source.previous_parent_group.map(|gid| UUID(gid.uuid())),
-        })
+        }
     }
 }
 
@@ -245,6 +213,5 @@ mod tests {
         assert!(group.0.enable_auto_type.unwrap());
         assert!(!group.0.enable_searching.unwrap());
         assert!(group.0.custom_data.is_some());
-        assert_eq!(group.0.children.len(), 4);
     }
 }

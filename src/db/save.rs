@@ -1,6 +1,11 @@
 use thiserror::Error;
 
-use crate::{config::DatabaseVersion, db::Database, DatabaseKey, CURRENT_TARGET_DATABASE_VERSION};
+use crate::{
+    config::{DatabaseVersion, KdfConfig},
+    db::Database,
+    limits::{KdfLimit, KdfLimits, OpenLimits},
+    DatabaseKey, CURRENT_TARGET_DATABASE_VERSION,
+};
 
 impl Database {
     /// Upgrades the database to the current format version supported for saving.
@@ -41,12 +46,72 @@ impl Database {
     }
 
     /// Saves the database to the given destination, using the provided key for encryption.
+    ///
+    /// Groups nested deeper than the default of
+    /// [`OpenLimits::max_group_depth`](crate::limits::OpenLimits::max_group_depth) are refused with
+    /// [`DatabaseSaveError::GroupNestingTooDeep`] before anything is written; see
+    /// [`Database::save_with_limits`]. **An application that raised
+    /// [`OpenLimits::max_group_depth`](crate::limits::OpenLimits::max_group_depth) to open a
+    /// database must save it with [`Database::save_with_limits`] and the same limits**: this
+    /// method applies the default, and refuses a database that was opened with a higher one if
+    /// its groups are nested more deeply.
+    ///
+    /// Elements that the library does not model, such as unknown elements inside `Group`,
+    /// `Entry` and `Meta`, are ignored when a database is opened and so are not written (see
+    /// [`OpenLimits`]).
+    ///
+    /// # Key derivation settings
+    ///
+    /// The key derivation in [`DatabaseConfig::kdf_config`](crate::config::DatabaseConfig) is used
+    /// as it is and *not* checked against any limit: saving is the application's own choice, and
+    /// it is not blocked. But [`Database::open`] and [`Database::parse`] refuse a file whose key
+    /// derivation exceeds [`KdfLimits::default`](crate::limits::KdfLimits), so a database saved
+    /// with, say, 2 GiB of Argon2 memory or 100 lanes can only be opened again with higher
+    /// limits (see [`Database::parse_with_limits`]). Use
+    /// [`KdfLimits::check`](crate::limits::KdfLimits::check) on the configuration to find out
+    /// beforehand. Settings that Argon2 cannot run at all (more than `u32::MAX` iterations, or
+    /// memory above 4 TiB) are refused with [`DatabaseSaveError::UnsupportedKdfConfig`] before
+    /// anything is written, instead of being truncated into another key derivation.
     pub fn save(
         &self,
         destination: &mut dyn std::io::Write,
         key: DatabaseKey,
     ) -> Result<(), DatabaseSaveError> {
+        self.save_with_limits(destination, key, &OpenLimits::default())
+    }
+
+    /// Saves the database like [`Database::save`], with a different limit on the nesting of groups
+    ///
+    /// Only [`OpenLimits::max_group_depth`] applies when saving. An application that opened a file
+    /// with a raised `max_group_depth` must save it with the same limits (pass the `OpenLimits` it
+    /// opened with): with a lower one, a database whose groups are nested more deeply is refused
+    /// with [`DatabaseSaveError::GroupNestingTooDeep`] before anything is written. The limits on
+    /// the key derivation and on decompression are not applied: see [`Database::save`].
+    pub fn save_with_limits(
+        &self,
+        destination: &mut dyn std::io::Write,
+        key: DatabaseKey,
+        limits: &OpenLimits,
+    ) -> Result<(), DatabaseSaveError> {
         use crate::format::kdbx4::dump_kdbx4;
+
+        // Key derivation settings that cannot be run at all (not those that are merely expensive)
+        // are refused before anything is written, and not truncated into another key derivation.
+        KdfLimits::unlimited()
+            .check(&self.config.kdf_config)
+            .map_err(|limit| DatabaseSaveError::UnsupportedKdfConfig {
+                config: self.config.kdf_config.clone(),
+                limit,
+            })?;
+
+        // Writing does not use the stack for the nesting, but what an application does with a
+        // database that deep (removing a group, walking the tree) does: refuse what is nested more
+        // deeply than the limit, before anything is derived or written.
+        if self.max_group_depth() > limits.max_group_depth {
+            return Err(DatabaseSaveError::GroupNestingTooDeep {
+                limit: limits.max_group_depth,
+            });
+        }
 
         match self.config.version {
             DatabaseVersion::KDB(_) => Err(DatabaseSaveError::UnsupportedVersion(self.config.version.clone())),
@@ -91,6 +156,25 @@ pub enum DatabaseSaveError {
     /// Errors related to random number generation
     #[error(transparent)]
     Random(#[from] getrandom::Error),
+
+    /// The key derivation settings of the database cannot be used: Argon2 can run at most
+    /// `u32::MAX` iterations and 4 TiB of memory. Nothing was written.
+    #[error("The key derivation settings cannot be used ({limit}): {config:?}")]
+    UnsupportedKdfConfig {
+        /// The key derivation settings of the database
+        config: KdfConfig,
+
+        /// What they exceed
+        limit: KdfLimit,
+    },
+
+    /// The groups are nested more deeply than the limit allows
+    #[error("Groups are nested more deeply than the limit of {limit} levels")]
+    GroupNestingTooDeep {
+        /// The limit that was exceeded, see
+        /// [`OpenLimits::max_group_depth`](crate::limits::OpenLimits::max_group_depth)
+        limit: usize,
+    },
 
     /// Attempted to save a database with an unsupported version.
     #[error(

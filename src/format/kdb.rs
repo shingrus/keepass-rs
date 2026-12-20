@@ -4,6 +4,7 @@ use crate::{
     db::{fields, Database, DatabaseFormatError, DatabaseOpenError, GroupId, Value},
     format::{get_range, DatabaseVersion},
     key::{DatabaseKey, DatabaseKeyError},
+    limits::OpenLimits,
 };
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -78,6 +79,7 @@ fn parse_groups(
     db: &mut Database,
     header_num_groups: u32,
     data: &mut &[u8],
+    max_group_depth: usize,
 ) -> Result<HashMap<u32, GroupId>, DatabaseOpenError> {
     let mut gid_map: HashMap<u32, GroupId> = HashMap::new();
     gid_map.insert(0, db.root);
@@ -154,6 +156,13 @@ fn parse_groups(
                 )))? as usize;
 
                 let name = parsing_name.clone().unwrap_or_else(|| String::from(""));
+
+                // a group of level 0 is in the root group, so its depth is 2 (the root is level 1)
+                if level.saturating_add(2) > max_group_depth {
+                    return Err(DatabaseOpenError::GroupNestingTooDeep {
+                        limit: max_group_depth,
+                    });
+                }
 
                 let parent_id: GroupId = if level <= branch.len() {
                     branch.truncate(level);
@@ -387,11 +396,24 @@ fn parse_entries(
     Ok(())
 }
 
+/// The key derivation of a KDB file: always AES, with the rounds from the header
+fn kdf_config(header: &KDBHeader) -> KdfConfig {
+    KdfConfig::Aes {
+        rounds: u64::from(header.transform_rounds),
+    }
+}
+
+/// The key derivation parameters in the header of a KDB file, without verifying anything
+pub(crate) fn kdb_kdf_config(data: &[u8]) -> Result<KdfConfig, DatabaseOpenError> {
+    Ok(kdf_config(&KDBHeader::try_from(data)?))
+}
+
 /// Derive the master key from the composite key, transform seed, transform rounds and master seed
 fn derive_master_key(
     header: &KDBHeader,
+    kdf_config: &KdfConfig,
     db_key: &DatabaseKey,
-) -> Result<(Vec<u8>, KdfConfig), DatabaseOpenError> {
+) -> Result<Vec<u8>, DatabaseOpenError> {
     let key_elements = db_key.get_key_elements()?;
     let key_elements: Vec<&[u8]> = key_elements.iter().map(|v| &v[..]).collect();
     // A single key element that is 32 bytes long is used as it is (a single pass of SHA256, already
@@ -406,28 +428,32 @@ fn derive_master_key(
         None => calculate_sha256(&key_elements),
     };
 
-    // KDF is always AES
-    let kdf_config = KdfConfig::Aes {
-        rounds: u64::from(header.transform_rounds),
-    };
-
     let transformed_key = kdf_config
         .get_kdf_seeded(&header.transform_seed)
         .transform_key(&composite_key)?;
 
     let master_key = calculate_sha256(&[&header.master_seed, &transformed_key]).to_vec();
 
-    Ok((master_key, kdf_config))
+    Ok(master_key)
 }
 
-pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, DatabaseOpenError> {
+pub(crate) fn parse_kdb(
+    data: &[u8],
+    db_key: &DatabaseKey,
+    limits: &OpenLimits,
+) -> Result<Database, DatabaseOpenError> {
     let header = KDBHeader::try_from(data)?;
+
+    // Nothing in a KDB file is checked before the key derivation: look at what it costs first.
+    let kdf_config = kdf_config(&header);
+    limits.kdf.check_for_open(&kdf_config)?;
+
     let version = DatabaseVersion::KDB(header.subversion as u16);
 
     // Rest of file after header is payload
     let payload_encrypted = data.get(HEADER_SIZE..).ok_or(DatabaseOpenError::UnexpectedEof)?;
 
-    let (master_key, kdf_config) = derive_master_key(&header, db_key)?;
+    let master_key = derive_master_key(&header, &kdf_config, db_key)?;
 
     let outer_cipher_config = if header.flags & 2 != 0 {
         OuterCipherConfig::AES256
@@ -475,7 +501,7 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
 
     let mut pos = payload;
 
-    let gid_map = parse_groups(&mut db, header.num_groups, &mut pos)?;
+    let gid_map = parse_groups(&mut db, header.num_groups, &mut pos, limits.max_group_depth)?;
     parse_entries(&mut db, gid_map, header.num_entries, &mut pos)?;
 
     Ok(db)
@@ -599,7 +625,7 @@ mod tests {
     fn decrypted_fixture() -> (Vec<u8>, Vec<u8>) {
         let data = fixture();
         let header = KDBHeader::try_from(&data[..]).unwrap();
-        let (master_key, _) = derive_master_key(&header, &key()).unwrap();
+        let master_key = derive_master_key(&header, &kdf_config(&header), &key()).unwrap();
         let mut cipher = OuterCipherConfig::AES256
             .get_cipher(&master_key, &header.encryption_iv)
             .unwrap();
@@ -609,7 +635,7 @@ mod tests {
 
     fn master_key_of(header: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let parsed = KDBHeader::try_from(header).unwrap();
-        let (master_key, _) = derive_master_key(&parsed, &key()).unwrap();
+        let master_key = derive_master_key(&parsed, &kdf_config(&parsed), &key()).unwrap();
         (master_key, parsed.encryption_iv)
     }
 
@@ -665,7 +691,7 @@ mod tests {
 
     #[test]
     fn fixture_opens_with_the_right_password() {
-        let db = parse_kdb(&fixture(), &key()).unwrap();
+        let db = parse_kdb(&fixture(), &key(), &OpenLimits::default()).unwrap();
         assert_eq!(db.config.version, DatabaseVersion::KDB(2));
         assert_eq!(db.config.outer_cipher_config, OuterCipherConfig::AES256);
         assert_eq!(db.root().name, "Root");
@@ -680,7 +706,7 @@ mod tests {
         let data = fixture();
         for i in 0..64 {
             let wrong = DatabaseKey::new().with_password(&format!("wrong password {}", i));
-            let res = parse_kdb(&data, &wrong);
+            let res = parse_kdb(&data, &wrong, &OpenLimits::default());
             assert!(is_incorrect_key(&res), "wrong password {}: {:?}", i, res);
         }
     }
@@ -694,9 +720,9 @@ mod tests {
 
         // the cipher really changed, the contents did not
         assert_ne!(&twofish[HEADER_SIZE..], &fixture()[HEADER_SIZE..]);
-        let db = parse_kdb(&twofish, &key()).unwrap();
+        let db = parse_kdb(&twofish, &key(), &OpenLimits::default()).unwrap();
         assert_eq!(db.config.outer_cipher_config, OuterCipherConfig::Twofish);
-        assert!(dump_db(&db) == dump_db(&parse_kdb(&fixture(), &key()).unwrap()));
+        assert!(dump_db(&db) == dump_db(&parse_kdb(&fixture(), &key(), &OpenLimits::default()).unwrap()));
 
         // and re-encrypting with AES reproduces the fixture's payload byte for byte
         let aes = build(&header, &OuterCipherConfig::AES256, &payload, &hash, true);
@@ -704,7 +730,7 @@ mod tests {
 
         for i in 0..64 {
             let wrong = DatabaseKey::new().with_password(&format!("wrong password {}", i));
-            let res = parse_kdb(&twofish, &wrong);
+            let res = parse_kdb(&twofish, &wrong, &OpenLimits::default());
             assert!(is_incorrect_key(&res), "twofish, wrong password {}: {:?}", i, res);
         }
     }
@@ -717,7 +743,7 @@ mod tests {
         lengths.extend((HEADER_SIZE + 70..n).step_by(37));
         lengths.extend(n - 70..n);
         for len in lengths {
-            let res = parse_kdb(&data[..len], &key());
+            let res = parse_kdb(&data[..len], &key(), &OpenLimits::default());
             if len == n {
                 continue;
             }
@@ -751,7 +777,7 @@ mod tests {
                     let mut raw = vec![0xAB; len];
                     raw[len - 1] = last;
                     let file = build(&header, &cipher, &raw, &hash, false);
-                    let res = parse_kdb(&file, &key());
+                    let res = parse_kdb(&file, &key(), &OpenLimits::default());
                     // invalid padding, or valid padding followed by a hash mismatch
                     assert!(
                         is_incorrect_key(&res),
@@ -767,7 +793,7 @@ mod tests {
             // empty payload, with and without padding
             for pad in [true, false] {
                 let file = build(&header, &cipher, &[], &hash, pad);
-                let res = parse_kdb(&file, &key());
+                let res = parse_kdb(&file, &key(), &OpenLimits::default());
                 assert!(
                     is_incorrect_key(&res),
                     "{:?} empty payload, pad {}: {:?}",
@@ -787,7 +813,7 @@ mod tests {
             ] {
                 let garbage_hash = calculate_sha256(&[&garbage]);
                 let file = build(&header, &cipher, &garbage, &garbage_hash, true);
-                let res = parse_kdb(&file, &key());
+                let res = parse_kdb(&file, &key(), &OpenLimits::default());
                 assert!(
                     res.is_err() && !is_incorrect_key(&res),
                     "{:?} garbage payload: {:?}",
@@ -802,7 +828,11 @@ mod tests {
     fn corrupt_hash_with_valid_padding_is_incorrect_key() {
         let (header, payload) = decrypted_fixture();
         let file = build(&header, &OuterCipherConfig::AES256, &payload, &[0u8; 32], true);
-        assert!(is_incorrect_key(&parse_kdb(&file, &key())));
+        assert!(is_incorrect_key(&parse_kdb(
+            &file,
+            &key(),
+            &OpenLimits::default()
+        )));
     }
 
     /// Parse a plaintext payload the way `parse_kdb` does once the payload is decrypted
@@ -817,7 +847,12 @@ mod tests {
         };
         let mut db = Database::with_data(config, GroupId::new());
         let mut pos = payload;
-        let gid_map = parse_groups(&mut db, num_groups, &mut pos)?;
+        let gid_map = parse_groups(
+            &mut db,
+            num_groups,
+            &mut pos,
+            OpenLimits::default().max_group_depth,
+        )?;
         parse_entries(&mut db, gid_map, num_entries, &mut pos)?;
         Ok(db)
     }
@@ -936,8 +971,121 @@ mod tests {
         ] {
             let key = DatabaseKey::new().with_keyfile(&mut xml.as_bytes()).unwrap();
             // a wrong key, but a key
-            let res = parse_kdb(&fixture(), &key);
+            let res = parse_kdb(&fixture(), &key, &OpenLimits::default());
             assert!(is_incorrect_key(&res), "{:?}", res);
         }
+    }
+    /// The payload of `count` nested groups: group `i` has level `i`
+    fn nested_groups_payload(count: u16) -> Vec<u8> {
+        let mut payload = Vec::new();
+        let mut field = |field_type: u16, value: &[u8]| {
+            payload.extend_from_slice(&field_type.to_le_bytes());
+            payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            payload.extend_from_slice(value);
+        };
+        for level in 0..count {
+            field(0x0001, &(u32::from(level) + 1).to_le_bytes());
+            field(0x0002, b"group\0");
+            field(0x0008, &level.to_le_bytes());
+            field(0xffff, &[]);
+        }
+        payload
+    }
+
+    /// The `level` of a group is how deeply it is nested; too deep is an error
+    #[test]
+    fn group_levels_are_limited() {
+        let new_db = || {
+            let config = DatabaseConfig {
+                version: DatabaseVersion::KDB(2),
+                outer_cipher_config: OuterCipherConfig::AES256,
+                compression_config: CompressionConfig::None,
+                inner_cipher_config: InnerCipherConfig::Plain,
+                kdf_config: KdfConfig::Aes { rounds: 1 },
+                public_custom_data: Default::default(),
+            };
+            Database::with_data(config, GroupId::new())
+        };
+
+        // levels 0 ... 3 are groups at depth 2 ... 5: the root group is depth 1
+        let payload = nested_groups_payload(4);
+        for (limit, ok) in [
+            (5, true),
+            (6, true),
+            (usize::MAX, true),
+            (4, false),
+            (2, false),
+            (0, false),
+        ] {
+            let mut db = new_db();
+            let res = parse_groups(&mut db, 4, &mut &payload[..], limit);
+            if ok {
+                assert!(res.is_ok(), "limit {}: {:?}", limit, res.err());
+                assert_eq!(db.max_group_depth(), 5);
+            } else {
+                assert!(
+                    matches!(res, Err(DatabaseOpenError::GroupNestingTooDeep { limit: l }) if l == limit),
+                    "limit {}: {:?}",
+                    limit,
+                    res.map(|_| ())
+                );
+            }
+        }
+
+        // the largest level that a file can have is not a panic and not an overflow
+        let mut payload = Vec::new();
+        for (field_type, value) in [
+            (0x0001u16, 1u32.to_le_bytes().to_vec()),
+            (0x0008, u16::MAX.to_le_bytes().to_vec()),
+            (0xffff, vec![]),
+        ] {
+            payload.extend_from_slice(&field_type.to_le_bytes());
+            payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&value);
+        }
+        let res = parse_groups(&mut new_db(), 1, &mut &payload[..], 128);
+        assert!(matches!(
+            res,
+            Err(DatabaseOpenError::GroupNestingTooDeep { limit: 128 })
+        ));
+    }
+
+    /// A KDB file asking for more key derivation than the limits allow is refused before it is run
+    #[test]
+    fn expensive_key_derivation_is_refused() {
+        use crate::limits::{KdfLimit, KdfLimits};
+
+        let mut data = fixture();
+        data[120..124].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        for key in [key(), DatabaseKey::new().with_password("wrong")] {
+            let started = std::time::Instant::now();
+            let res = parse_kdb(&data, &key, &OpenLimits::default());
+            assert!(
+                matches!(
+                    res,
+                    Err(DatabaseOpenError::KdfTooExpensive {
+                        config: KdfConfig::Aes { rounds },
+                        limit: KdfLimit::AesRounds { max: 500_000_000 },
+                    }) if rounds == u64::from(u32::MAX)
+                ),
+                "{:?}",
+                res.map(|_| ())
+            );
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        }
+
+        assert!(matches!(
+            kdb_kdf_config(&data),
+            Ok(KdfConfig::Aes { rounds }) if rounds == u64::from(u32::MAX)
+        ));
+
+        // the fixture itself is cheap, and a tighter limit refuses it
+        let tight = OpenLimits::default().with_kdf(KdfLimits::default().with_max_aes_rounds(5999));
+        assert!(matches!(
+            parse_kdb(&fixture(), &key(), &tight),
+            Err(DatabaseOpenError::KdfTooExpensive { .. })
+        ));
+        assert!(parse_kdb(&fixture(), &key(), &OpenLimits::default()).is_ok());
     }
 }

@@ -9,7 +9,7 @@ use crate::{
 
 #[cfg(feature = "save_kdbx4")]
 pub(crate) use crate::format::kdbx4::dump::dump_kdbx4;
-pub(crate) use crate::format::kdbx4::parse::{decrypt_kdbx4, parse_kdbx4};
+pub(crate) use crate::format::kdbx4::parse::{decrypt_kdbx4, kdbx4_kdf_config, parse_kdbx4};
 
 pub use crate::format::kdbx4::parse::{Kdbx4InnerHeaderError, Kdbx4OpenError, Kdbx4OuterHeaderError};
 
@@ -67,6 +67,7 @@ mod kdbx4_tests {
     use crate::db::{fields, Value};
     use crate::format::kdbx4::dump::dump_kdbx4;
     use crate::format::DatabaseVersion;
+    use crate::limits::OpenLimits;
     use crate::{
         config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
         db::Database,
@@ -100,7 +101,7 @@ mod kdbx4_tests {
         let mut encrypted_db = Vec::new();
         dump_kdbx4(&db, &db_key, &mut encrypted_db).unwrap();
 
-        let decrypted_db = parse_kdbx4(&encrypted_db, &db_key).unwrap();
+        let decrypted_db = parse_kdbx4(&encrypted_db, &db_key, &OpenLimits::default()).unwrap();
 
         assert_eq!(decrypted_db.num_entries(), 3);
     }
@@ -129,7 +130,7 @@ mod kdbx4_tests {
         let mut encrypted_db = Vec::new();
         dump_kdbx4(&db, &db_key, &mut encrypted_db).unwrap();
 
-        let decrypted_db = parse_kdbx4(&encrypted_db, &db_key).unwrap();
+        let decrypted_db = parse_kdbx4(&encrypted_db, &db_key, &OpenLimits::default()).unwrap();
 
         assert_eq!(decrypted_db.num_entries(), 3);
 
@@ -208,7 +209,7 @@ mod kdbx4_tests {
         let mut encrypted_db = Vec::new();
         dump_kdbx4(&db, &db_key, &mut encrypted_db).unwrap();
 
-        let decrypted_db = parse_kdbx4(&encrypted_db, &db_key).unwrap();
+        let decrypted_db = parse_kdbx4(&encrypted_db, &db_key, &OpenLimits::default()).unwrap();
 
         assert_eq!(decrypted_db.num_entries(), 1);
 
@@ -275,7 +276,7 @@ mod kdbx4_tests {
         let mut encrypted_db = Vec::new();
         dump_kdbx4(&db, &db_key, &mut encrypted_db).unwrap();
 
-        let decrypted_db = parse_kdbx4(&encrypted_db, &db_key).unwrap();
+        let decrypted_db = parse_kdbx4(&encrypted_db, &db_key, &OpenLimits::default()).unwrap();
 
         dbg!(&db, &decrypted_db);
 

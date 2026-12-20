@@ -18,7 +18,10 @@ pub(crate) fn read_hmac_block_stream(
     let mut pos = 0;
     let mut block_index: u64 = 0;
 
-    while pos < data.len() {
+    // The stream ends with an empty block, whose HMAC covers its index: it is what shows that no
+    // block was cut off at the end by someone without the key. A stream that merely stops, even
+    // at the boundary between two blocks, is truncated.
+    loop {
         let hmac = get_range(data, pos, 32).ok_or(BlockStreamError::Eof)?;
         let size_bytes = get_range(data, pos + 32, 4).ok_or(BlockStreamError::Eof)?;
         let size = LittleEndian::read_u32(size_bytes) as usize;
@@ -47,6 +50,8 @@ pub(crate) fn read_hmac_block_stream(
 
         out.extend_from_slice(block);
     }
+
+    // anything after the terminating block is not part of the stream
 
     Ok(out)
 }
@@ -120,8 +125,8 @@ pub enum BlockStreamError {
         block_index: u64,
     },
 
-    /// The end of the file was reached unexpectedly while reading a block, indicating that the
-    /// data may be incomplete or corrupted.
+    /// The end of the file was reached unexpectedly while reading a block, or before the empty
+    /// block that ends the stream, indicating that the data may be incomplete or corrupted.
     #[error("unexpected end of file")]
     Eof,
 }
@@ -162,17 +167,61 @@ mod tests {
     #[test]
     fn valid_stream_is_read() {
         assert_eq!(read_hmac_block_stream(&stream(), &key()).unwrap(), b"helloabc");
-        assert_eq!(read_hmac_block_stream(&[], &key()).unwrap(), b"");
+
+        // a stream of nothing but the terminating block
+        assert_eq!(read_hmac_block_stream(&block(0, 0, b""), &key()).unwrap(), b"");
     }
 
+    /// Every proper prefix is an error, at a block boundary as well: only the terminating empty
+    /// block shows that the stream is complete
     #[test]
     fn truncated_streams_are_errors() {
         let stream = stream();
-        // a stream cut inside a block is an error; one cut between blocks is read as far as it goes
         for len in 0..stream.len() {
             let res = read_hmac_block_stream(&stream[..len], &key());
-            let between_blocks = len == 0 || len == 36 + 5 || len == 36 + 5 + 36 + 3;
-            assert_eq!(res.is_ok(), between_blocks, "prefix of {} bytes: {:?}", len, res);
+            assert!(
+                matches!(res, Err(BlockStreamError::Eof)),
+                "prefix of {} bytes: {:?}",
+                len,
+                res
+            );
+        }
+        assert!(read_hmac_block_stream(&stream, &key()).is_ok());
+    }
+
+    #[test]
+    fn a_stream_without_the_terminating_block_is_an_error() {
+        let mut stream = block(0, 5, b"hello");
+        stream.extend(block(1, 3, b"abc"));
+        assert!(matches!(
+            read_hmac_block_stream(&stream, &key()),
+            Err(BlockStreamError::Eof)
+        ));
+        assert!(matches!(
+            read_hmac_block_stream(&[], &key()),
+            Err(BlockStreamError::Eof)
+        ));
+    }
+
+    /// What the writer of this crate emits is a complete stream: it ends with the empty block
+    #[cfg(feature = "save_kdbx4")]
+    #[test]
+    fn the_writer_terminates_the_stream() {
+        for data in [&b""[..], b"hello", &[7u8; 100_000][..]] {
+            let written = write_hmac_block_stream(data, &key());
+
+            // the last 36 bytes are the empty block
+            assert_eq!(written[written.len() - 4..], [0, 0, 0, 0]);
+            assert_eq!(read_hmac_block_stream(&written, &key()).unwrap(), data);
+
+            // and nothing less than the whole is a stream
+            for len in [0, 1, written.len() / 2, written.len() - 1, written.len() - 36] {
+                assert!(
+                    read_hmac_block_stream(&written[..len], &key()).is_err(),
+                    "{} bytes",
+                    len
+                );
+            }
         }
     }
 
