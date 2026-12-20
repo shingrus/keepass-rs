@@ -55,6 +55,10 @@ impl Times {
     /// Returns the current time, without the nanoseconds since the last leap second.
     #[allow(clippy::unwrap_used, clippy::missing_panics_doc)] // current time should always be valid
     pub fn now() -> NaiveDateTime {
+        #[cfg(feature = "test_clock")]
+        if let Some(fixed) = test_clock::get() {
+            return fixed;
+        }
         let now = now_timestamp();
         chrono::DateTime::from_timestamp(now, 0).unwrap().naive_utc()
     }
@@ -78,5 +82,36 @@ impl Times {
             expires: Some(false),
             usage_count: Some(0),
         }
+    }
+}
+
+#[cfg(feature = "test_clock")]
+mod test_clock {
+    use chrono::NaiveDateTime;
+    use std::cell::Cell;
+
+    thread_local! {
+        static FIXED: Cell<Option<NaiveDateTime>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn get() -> Option<NaiveDateTime> {
+        FIXED.with(Cell::get)
+    }
+
+    pub(super) fn set(time: Option<NaiveDateTime>) {
+        FIXED.with(|fixed| fixed.set(time));
+    }
+}
+
+#[cfg(feature = "test_clock")]
+impl Times {
+    /// Fix the clock [Times::now] reads, for the current thread only: `Some(time)` makes it return
+    /// `time` until it is set again, `None` goes back to the system clock.
+    ///
+    /// For tests that need to control which of two changes is the newer one, where the one-second
+    /// resolution of the file format makes the real clock ambiguous. Behind the `test_clock`
+    /// feature, which a program has no reason to enable.
+    pub fn set_test_clock(time: Option<NaiveDateTime>) {
+        test_clock::set(time);
     }
 }

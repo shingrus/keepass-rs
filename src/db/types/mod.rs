@@ -542,6 +542,16 @@ impl Database {
     /// positions that no longer hold the same version, of attachments and of
     /// custom icons. This puts all of that right.
     pub fn remove_unused_attachments(&mut self) -> usize {
+        self.rebuild_attachment_refs();
+        let before = self.attachments.len();
+        self.attachments
+            .retain(|_, attachment| !attachment.entries.is_empty());
+        before - self.attachments.len()
+    }
+
+    /// Rebuilds each attachment's references, and each custom icon's, from the entries and their
+    /// history as they are now, and removes nothing. See [Database::remove_unused_attachments].
+    pub(crate) fn rebuild_attachment_refs(&mut self) {
         self.rebuild_icon_refs();
         for attachment in self.attachments.values_mut() {
             attachment.entries.clear();
@@ -557,10 +567,6 @@ impl Database {
                 }
             }
         }
-        let before = self.attachments.len();
-        self.attachments
-            .retain(|_, attachment| !attachment.entries.is_empty());
-        before - self.attachments.len()
     }
 
     /// Find an attachment of the database that has exactly this content: the same bytes and the

@@ -50,7 +50,7 @@ pub mod fields;
 mod open;
 mod types;
 
-#[cfg(feature = "_merge")]
+#[cfg(feature = "merge")]
 pub mod merge;
 
 #[cfg(feature = "totp")]

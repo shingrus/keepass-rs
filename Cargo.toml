@@ -29,7 +29,9 @@ serialization = ["serde_json", "chrono/serde"]
 totp = ["totp-lite", "url", "base32"]
 save_kdbx4 = []
 challenge_response = ["sha1", "dep:challenge_response"]
-_merge = []
+merge = []
+# Lets a test fix the clock of the current thread (see `Times::set_test_clock`). Not for production use.
+test_clock = []
 
 default = []
 
@@ -175,4 +177,4 @@ required-features = ["save_kdbx4"]
 
 [[example]]
 name = "merge_databases"
-required-features = ["_merge"]
+required-features = ["merge"]

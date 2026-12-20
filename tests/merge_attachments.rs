@@ -1,5 +1,5 @@
 //! Merging entries whose attachments changed.
-#![cfg(all(feature = "_merge", feature = "save_kdbx4"))]
+#![cfg(all(feature = "merge", feature = "save_kdbx4"))]
 #![allow(missing_docs, clippy::expect_used, clippy::unwrap_used)]
 
 mod common;

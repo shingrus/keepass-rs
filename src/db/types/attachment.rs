@@ -527,7 +527,7 @@ mod tests {
         db.assert_refs_consistent();
     }
 
-    #[cfg(feature = "_merge")]
+    #[cfg(feature = "merge")]
     #[test]
     fn a_merge_keeps_what_the_source_shares_shared() {
         use crate::db::GroupId;
