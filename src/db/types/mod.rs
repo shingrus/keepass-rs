@@ -366,6 +366,17 @@ impl Database {
     /// attachment that nothing refers to any more is removed. Returns how many
     /// versions were removed.
     pub(crate) fn enforce_history_limits(&mut self, entry_id: EntryId) -> usize {
+        self.enforce_history_limits_keeping(entry_id, &|_, _| false)
+    }
+
+    /// [`Database::enforce_history_limits`], except that the versions `keep` says yes to are not
+    /// removed, whatever the limits are: the oldest versions that are not kept are removed
+    /// instead, and if that is not enough the history stays over the limit by the versions kept.
+    pub(crate) fn enforce_history_limits_keeping(
+        &mut self,
+        entry_id: EntryId,
+        keep: &dyn Fn(&Database, &Entry) -> bool,
+    ) -> usize {
         let max_items = self
             .meta
             .history_max_items
@@ -379,36 +390,64 @@ impl Database {
             return 0;
         };
 
+        let kept: Vec<bool> = history
+            .entries
+            .iter()
+            .map(|version| keep(self, version))
+            .collect();
+        let is_kept = |i: usize| kept.get(i).copied().unwrap_or(false);
+
         // the positions of the versions, the oldest first: a stable sort, so that for the same
         // time (or none) the one that comes first in the history goes first
         let mut oldest_first: Vec<usize> = (0..history.entries.len()).collect();
         oldest_first.sort_by_key(|&i| history.entries.get(i).and_then(|v| v.times.last_modification));
 
-        let mut remove = max_items.map_or(0, |max| history.entries.len().saturating_sub(max));
+        // by count: the oldest versions that may go
+        let mut removed = vec![false; history.entries.len()];
+        let mut to_remove = max_items.map_or(0, |max| history.entries.len().saturating_sub(max));
+        for &i in &oldest_first {
+            if to_remove == 0 {
+                break;
+            }
+            if !is_kept(i) {
+                if let Some(flag) = removed.get_mut(i) {
+                    *flag = true;
+                }
+                to_remove -= 1;
+            }
+        }
+        // by size: what is left must fit, the oldest that may go first
         if let Some(max) = max_size {
-            let sizes: Vec<usize> = oldest_first
+            let sizes: Vec<(usize, usize)> = oldest_first
                 .iter()
-                .skip(remove)
-                .filter_map(|&i| history.entries.get(i))
-                .map(|version| self.history_version_size(version))
+                .copied()
+                .filter(|&i| !removed.get(i).copied().unwrap_or(false))
+                .filter_map(|i| {
+                    history
+                        .entries
+                        .get(i)
+                        .map(|version| (i, self.history_version_size(version)))
+                })
                 .collect();
-            let mut total = sizes.iter().fold(0usize, |sum, size| sum.saturating_add(*size));
-            for size in sizes {
+            let mut total = sizes
+                .iter()
+                .fold(0usize, |sum, (_, size)| sum.saturating_add(*size));
+            for (i, size) in sizes {
                 if total <= max {
                     break;
                 }
+                if is_kept(i) {
+                    continue;
+                }
                 total -= size;
-                remove += 1;
+                if let Some(flag) = removed.get_mut(i) {
+                    *flag = true;
+                }
             }
         }
+        let remove = removed.iter().filter(|flag| **flag).count();
         if remove == 0 {
             return 0;
-        }
-        let mut removed = vec![false; history.entries.len()];
-        for &i in oldest_first.iter().take(remove) {
-            if let Some(flag) = removed.get_mut(i) {
-                *flag = true;
-            }
         }
 
         // what the entry refers to before, to let go of what it no longer uses

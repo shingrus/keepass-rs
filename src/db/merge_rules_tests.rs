@@ -1465,17 +1465,23 @@ fn pointers_to_missing_groups_are_cleared() {
     assert_stable(&m, &b);
 }
 
-/// The key derivation, the cipher, the time the master key was changed, the history limits and
-/// the memory protection of the destination are never taken from the source, however new its
-/// settings are.
+/// The key derivation, the cipher and the time the master key was changed of the destination are
+/// never taken from the source (`merge` does not look at the configuration at all). The settings
+/// that have no time of their own (history limits, memory protection, maintenance days, master
+/// key change recommendation and requirement, colour) go with the time of the settings: the
+/// source's when it is newer; when it is not, the destination's, unless the options say to take
+/// the source's on equal or unknown times.
 #[test]
-fn settings_of_the_destination_are_never_taken_from_the_source() {
+fn settings_follow_the_time_of_the_settings_and_the_key_is_never_taken() {
     let mut a = standard();
     a.config.kdf_config = KdfConfig::Aes { rounds: 11 };
     a.config.outer_cipher_config = OuterCipherConfig::AES256;
     a.meta.master_key_changed = Some(at(100));
     a.meta.history_max_items = Some(7);
     a.meta.history_max_size = Some(70_000);
+    a.meta.maintenance_history_days = Some(5);
+    a.meta.master_key_change_rec = Some(30);
+    a.meta.master_key_change_force = Some(60);
     a.meta.memory_protection = Some(MemoryProtection::default());
     a.meta.settings_changed = Some(at(100));
     let mut b = a.clone();
@@ -1484,6 +1490,9 @@ fn settings_of_the_destination_are_never_taken_from_the_source() {
     b.meta.master_key_changed = Some(at(900));
     b.meta.history_max_items = Some(3);
     b.meta.history_max_size = Some(30);
+    b.meta.maintenance_history_days = Some(9);
+    b.meta.master_key_change_rec = Some(31);
+    b.meta.master_key_change_force = Some(61);
     b.meta.memory_protection = Some(MemoryProtection {
         protect_title: true,
         protect_username: true,
@@ -1494,14 +1503,45 @@ fn settings_of_the_destination_are_never_taken_from_the_source() {
     b.meta.settings_changed = Some(at(900));
     b.meta.last_selected_group = Some(gid(G2).uuid());
 
+    // the newer source's settings are taken, the key and the configuration are not
     let (m, _) = merged(&a, &b);
     assert_eq!(m.config, a.config);
     assert_eq!(m.meta.master_key_changed, a.meta.master_key_changed);
-    assert_eq!(m.meta.history_max_items, Some(7));
-    assert_eq!(m.meta.history_max_size, Some(70_000));
-    assert_eq!(m.meta.memory_protection, a.meta.memory_protection);
+    assert_eq!(m.meta.history_max_items, Some(3));
+    assert_eq!(m.meta.history_max_size, Some(30));
+    assert_eq!(m.meta.maintenance_history_days, Some(9));
+    assert_eq!(m.meta.master_key_change_rec, Some(31));
+    assert_eq!(m.meta.master_key_change_force, Some(61));
+    assert_eq!(m.meta.memory_protection, b.meta.memory_protection);
+    assert_eq!(m.meta.settings_changed, Some(at(900)));
     assert_eq!(m.meta.last_selected_group, a.meta.last_selected_group);
     assert_stable(&m, &b);
+
+    // the older source's are not, the other way round
+    let (m, _) = merged(&b, &a);
+    assert_eq!(m.meta.history_max_items, Some(3));
+    assert_eq!(m.meta.memory_protection, b.meta.memory_protection);
+    assert_eq!(m.config, b.config);
+
+    // equal times: the destination's, unless the options say otherwise
+    let mut c = b.clone();
+    c.meta.settings_changed = Some(at(100));
+    let (m, _) = merged(&a, &c);
+    assert_eq!(m.meta.history_max_items, Some(7));
+    let mut taken = a.clone();
+    taken
+        .merge_with(&c, &MergeOptions::default().prefer_source_settings_on_tie(true))
+        .unwrap();
+    assert_eq!(taken.meta.history_max_items, Some(3));
+    assert_eq!(taken.meta.memory_protection, c.meta.memory_protection);
+    assert_eq!(taken.config, a.config);
+    // ... but not when the destination's time is the newer
+    let mut newer = a.clone();
+    newer.meta.settings_changed = Some(at(500));
+    newer
+        .merge_with(&c, &MergeOptions::default().prefer_source_settings_on_tie(true))
+        .unwrap();
+    assert_eq!(newer.meta.history_max_items, Some(7));
 }
 
 // ---- 10. attachments --------------------------------------------------------------------------
@@ -1746,11 +1786,12 @@ fn a_new_entry_brings_the_attachments_of_its_history() {
     assert_stable(&m, &source);
 }
 
-/// With a history limit of 0 versions, the version a merge files is dropped again, and its
-/// attachment leaves the pool with it; the conflict event is all that is left of it.
+/// With a history limit of 0 versions, the version a merge files because it lost is kept anyway
+/// (with its attachment): the history is one version over the limit, until the next edit of the
+/// entry applies the limit as for any version.
 #[test]
-fn history_limit_zero_drops_the_filed_version_and_its_attachment() {
-    // the destination's version loses and would be filed
+fn a_version_filed_as_the_loser_is_kept_over_a_limit_of_zero() {
+    // the destination's version loses and is filed
     let base = standard();
     let mut dest = base.clone();
     dest.meta.history_max_items = Some(0);
@@ -1763,9 +1804,9 @@ fn history_limit_zero_drops_the_filed_version_and_its_attachment() {
 
     let (m, log) = merged(&dest, &source);
     assert_eq!(title(&m, E1), "src");
-    assert!(history_titles(&m, E1).is_empty());
-    assert_eq!(m.num_attachments(), 0);
-    assert!(current_attachments(&m, E1).is_empty());
+    assert_eq!(history_titles(&m, E1), ["dest"]);
+    assert_eq!(m.num_attachments(), 1);
+    assert_eq!(version_attachments(&m, E1, 0), [content("f", b"PPPP", false)]);
     assert!(matches!(
         entry_events(&log, E1).as_slice(),
         [MergeEventType::Conflict {
@@ -1774,7 +1815,7 @@ fn history_limit_zero_drops_the_filed_version_and_its_attachment() {
     ));
     assert_pool_healthy(&m);
 
-    // the source's version loses and would be filed
+    // the source's version loses and is filed
     let mut dest = base.clone();
     dest.meta.history_max_items = Some(0);
     set_current(&mut dest, E1, 200, "dest");
@@ -1786,8 +1827,9 @@ fn history_limit_zero_drops_the_filed_version_and_its_attachment() {
 
     let (m, log) = merged(&dest, &source);
     assert_eq!(title(&m, E1), "dest");
-    assert!(history_titles(&m, E1).is_empty());
-    assert_eq!(m.num_attachments(), 0);
+    assert_eq!(history_titles(&m, E1), ["src"]);
+    assert_eq!(version_attachments(&m, E1, 0), [content("f", b"RRRR", false)]);
+    assert_eq!(m.num_attachments(), 1);
     assert!(matches!(
         entry_events(&log, E1).as_slice(),
         [MergeEventType::Conflict {
@@ -2325,4 +2367,243 @@ fn a_deleted_icon_that_an_entry_uses_stays() {
         assert!(!m.custom_icons.contains_key(&unused), "the unused one goes");
         assert_eq!(entry(&m, E1).icon, Some(Icon::Custom(id)));
     }
+}
+
+// ---- the version that lost is not removed by the limits ---------------------------------------
+
+/// With a count limit, the version that lost (the other side's only edit, the oldest of all)
+/// stays and the other versions are trimmed to make room; the same in both directions.
+#[test]
+fn the_loser_is_kept_when_the_count_limit_would_cut_it() {
+    let mut base = standard();
+    base.meta.history_max_items = Some(3);
+    let mut a = base.clone();
+    let mut b = base;
+    for (secs, title) in [
+        (2002, "pa1"),
+        (2004, "pa2"),
+        (2006, "pa3"),
+        (2008, "pa4"),
+        (2010, "pa5"),
+    ] {
+        edit(&mut a, E1, title, secs);
+    }
+    edit(&mut b, E1, "pb", 2001);
+    let mut results = Vec::new();
+    for (dest, source) in [(&a, &b), (&b, &a)] {
+        let (m, log) = merged(dest, source);
+        assert_eq!(title(&m, E1), "pa5");
+        let history = history_titles(&m, E1);
+        assert!(history.contains(&"pb".to_string()), "{history:?}");
+        assert_eq!(history.len(), 3, "{history:?}");
+        assert!(entry_events(&log, E1)
+            .iter()
+            .any(|e| matches!(e, MergeEventType::Conflict { .. })));
+        results.push(history);
+    }
+    assert_eq!(results[0], results[1], "the two directions agree");
+}
+
+/// With a size limit that cannot be met without the loser, the loser stays all the same.
+#[test]
+fn the_loser_is_kept_when_the_size_limit_cannot_be_met() {
+    let mut base = standard();
+    base.meta.history_max_size = Some(1);
+    let mut a = base.clone();
+    let mut b = base;
+    edit(&mut a, E1, "pa1", 2002);
+    edit(&mut a, E1, "pa2", 2004);
+    edit(&mut b, E1, "pb", 2001);
+    for (dest, source) in [(&a, &b), (&b, &a)] {
+        let (m, _) = merged(dest, source);
+        assert_eq!(title(&m, E1), "pa2");
+        assert_eq!(history_titles(&m, E1), ["pb"]);
+    }
+}
+
+/// Without a conflict (the other side did not change the entry) nothing is protected: the
+/// limits trim as they always do.
+#[test]
+fn versions_that_lost_nothing_are_trimmed_as_always() {
+    let mut base = standard();
+    base.meta.history_max_items = Some(2);
+    let mut a = base.clone();
+    let b = base;
+    for (secs, title) in [(2002, "pa1"), (2004, "pa2"), (2006, "pa3"), (2008, "pa4")] {
+        edit(&mut a, E1, title, secs);
+    }
+    let (m, _) = merged(&b, &a);
+    assert_eq!(history_titles(&m, E1).len(), 2);
+}
+
+// ---- times in the future -----------------------------------------------------------------------
+
+const YEAR_3000: i64 = 32_503_680_000;
+
+/// A deletion record dated in the year 3000 is taken as now: it does not delete what was edited
+/// after now (by a clock that is ahead), and the record the destination keeps does not hold the
+/// far date.
+#[test]
+fn a_deletion_far_in_the_future_does_not_beat_a_later_edit() {
+    let base = standard();
+    let mut dest = base.clone();
+    edit(&mut dest, E1, "edited", 7000);
+    let mut source = base;
+    source.entry_mut(eid(E1)).unwrap().remove();
+    source.deleted_objects.insert(eid(E1).uuid(), Some(at(YEAR_3000)));
+    let mut m = dest.clone();
+    let log = clocked(6000, || m.merge(&source).unwrap());
+    assert_eq!(log.clamped_times, 1);
+    assert!(
+        m.entries.contains_key(&eid(E1)),
+        "the entry edited after `now` survives"
+    );
+    assert_eq!(title(&m, E1), "edited");
+    assert!(!m.deleted_objects.contains_key(&eid(E1).uuid()));
+    assert!(log.warnings.iter().any(|w| w.contains("in the future")));
+
+    // a real deletion (not in the future) still deletes
+    let mut source = standard();
+    source.entry_mut(eid(E1)).unwrap().remove();
+    source.deleted_objects.insert(eid(E1).uuid(), Some(at(5500)));
+    let mut m = standard();
+    edit(&mut m, E1, "edited", 5000);
+    let log = clocked(6000, || m.merge(&source).unwrap());
+    assert_eq!(log.clamped_times, 0);
+    assert!(!m.entries.contains_key(&eid(E1)));
+}
+
+/// A modification time far in the future does not win every later edit: it is taken as now, so
+/// an edit of the destination made after `now`... is not older than it; and what is written is
+/// the clamped time.
+#[test]
+fn a_modification_far_in_the_future_is_taken_as_now() {
+    let base = standard();
+    let dest = base.clone();
+    let mut source = base;
+    set_current(&mut source, E1, YEAR_3000, "future");
+    let mut m = dest.clone();
+    let log = clocked(6000, || m.merge(&source).unwrap());
+    assert_eq!(log.clamped_times, 1);
+    assert_eq!(title(&m, E1), "future");
+    assert_eq!(entry(&m, E1).times.last_modification, Some(at(6000)));
+    // and an edit of the destination that is newer than the clamped time wins
+    let mut dest = dest;
+    edit(&mut dest, E1, "later", 7000);
+    let mut m = dest.clone();
+    clocked(6000, || m.merge(&source).unwrap());
+    assert_eq!(title(&m, E1), "later");
+}
+
+/// A location change time far in the future does not decide the parent for ever.
+#[test]
+fn a_move_far_in_the_future_is_taken_as_now() {
+    let base = standard();
+    let mut dest = base.clone();
+    move_entry(&mut dest, E1, G11, 7000);
+    let mut source = base;
+    move_entry(&mut source, E1, G2, YEAR_3000);
+    let mut m = dest.clone();
+    let log = clocked(6000, || m.merge(&source).unwrap());
+    assert!(log.clamped_times >= 1);
+    assert_eq!(entry(&m, E1).parent, gid(G11), "the later real move wins");
+    assert_eq!(entry(&m, E1).times.location_changed, Some(at(7000)));
+}
+
+/// Times of the meta data, of groups, of versions and of custom data are counted too, and what is
+/// clamped is not counted again.
+#[test]
+fn every_time_that_is_compared_is_clamped() {
+    let mut source = standard();
+    let future = Some(at(YEAR_3000));
+    source.groups.get_mut(&gid(G2)).unwrap().times.last_modification = future;
+    source.groups.get_mut(&gid(G2)).unwrap().times.location_changed = future;
+    source.meta.database_name_changed = future;
+    source.meta.settings_changed = future;
+    source.meta.recyclebin_changed = future;
+    source.deleted_objects.insert(Uuid::from_u128(0x77), future);
+    source.meta.custom_data.insert(
+        "k".to_string(),
+        CustomDataItem {
+            value: Some(CustomDataValue::String("v".to_string())),
+            last_modification_time: future,
+        },
+    );
+    let mut m = standard();
+    let log = clocked(100, || m.merge(&source).unwrap());
+    assert_eq!(log.clamped_times, 7);
+    assert!(m
+        .deleted_objects
+        .values()
+        .all(|t| t.is_none_or(|t| t < at(YEAR_3000))));
+    assert_eq!(m.meta.settings_changed, Some(at(100)));
+    // merging the clamped result again clamps nothing
+    let log = clocked(100, || m.clone().merge(&source).unwrap());
+    assert_eq!(log.clamped_times, 7, "the source still has them");
+    let log = clocked(100, || m.merge(&m.clone()).unwrap());
+    assert_eq!(log.clamped_times, 0);
+}
+
+// ---- stale back-references ---------------------------------------------------------------------
+
+/// A deletion in the merge does not drop pool data that a history version still uses, even when
+/// the back-references of the destination were stale (missing) before the merge.
+#[test]
+fn a_deletion_does_not_drop_what_a_history_version_uses_when_references_are_stale() {
+    let mut base = standard();
+    add_entry(&mut base, G2, 0x300, "other", 10);
+    pool(&mut base, 0, A_BYTES, false);
+    // the version of E1 and the entry 0x300 both use the item; the entry is deleted by the source
+    file_version(&mut base, E1, 5, "old", &[("f", 0)]);
+    attach(&mut base, 0x300, None, "z", 0);
+    settle(&mut base);
+    let mut dest = base.clone();
+    let mut source = base;
+    source.entry_mut(eid(0x300)).unwrap().remove();
+    source.deleted_objects.insert(eid(0x300).uuid(), Some(at(500)));
+    // the destination's back-references forget the version: stale
+    for attachment in dest.attachments.values_mut() {
+        attachment
+            .entries
+            .retain(|(id, version)| *id != eid(E1) || version.is_none());
+    }
+    let (m, _) = merged(&dest, &source);
+    assert!(!m.entries.contains_key(&eid(0x300)));
+    assert_eq!(version_attachments(&m, E1, 0), [content("f", A_BYTES, false)]);
+}
+
+// ---- events and the limits ---------------------------------------------------------------------
+
+/// A union of histories that the limits then undo is no change: no event.
+#[test]
+fn a_history_union_that_the_limits_undo_is_no_event() {
+    let mut base = standard();
+    base.meta.history_max_items = Some(2);
+    let mut a = base.clone();
+    // a has two newer versions; b has older ones only
+    edit(&mut a, E1, "a1", 3000);
+    edit(&mut a, E1, "a2", 3002);
+    edit(&mut a, E1, "a3", 3004);
+    let mut b = a.clone();
+    // b's history holds an older version that a does not have, which the limit would cut
+    file_version(&mut b, E1, 1, "ancient", &[]);
+    let (m, log) = merged(&a, &b);
+    assert_eq!(history_titles(&m, E1), history_titles(&a, E1));
+    assert!(entry_events(&log, E1).is_empty(), "{:?}", log.events);
+}
+
+/// A history union that stays is an update.
+#[test]
+fn a_history_union_that_stays_is_an_update() {
+    let base = standard();
+    let mut a = base.clone();
+    let mut b = base;
+    file_version(&mut b, E1, 1, "ancient", &[]);
+    let (m, log) = merged(&a, &b);
+    assert!(history_titles(&m, E1).contains(&"ancient".to_string()));
+    assert!(matches!(
+        entry_events(&log, E1).as_slice(),
+        [MergeEventType::Updated]
+    ));
+    a.entries.clear();
 }

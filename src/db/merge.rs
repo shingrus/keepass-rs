@@ -72,6 +72,9 @@ pub enum MetaField {
     RecycleBin,
     /// The group containing entry templates.
     EntryTemplatesGroup,
+    /// The settings that have no time of their own: history limits, memory protection,
+    /// maintenance history days, the master key change recommendation and requirement.
+    Settings,
     /// A database-wide custom data item, identified by its key.
     CustomData(String),
 }
@@ -112,6 +115,58 @@ pub struct MergeLog {
     pub warnings: Vec<String>,
     /// The changes that were applied to the destination database.
     pub events: Vec<MergeEvent>,
+    /// Entries and groups that the merge could not put where the newer side has them, or at all,
+    /// because the place does not exist in the destination (an entry of the source whose group is
+    /// not there and cannot be brought, a move to a group that is not there). They stay where
+    /// they are, or are not added: **a caller that must not lose anything should treat a
+    /// non-empty list as a failure** and drop the destination. The merge brings back the groups
+    /// that surviving objects need, so this is not expected.
+    pub unplaced: Vec<MergeEventTarget>,
+    /// How many times of the source were later than 24 hours from now, and were taken as now (see
+    /// [`Database::merge`]).
+    pub clamped_times: usize,
+}
+
+/// What a merge is asked to do beyond the rules that apply always.
+#[derive(Debug, Default, Clone)]
+#[non_exhaustive]
+pub struct MergeOptions {
+    /// For the settings that have no time of their own (see [`Database::merge`]), take the
+    /// source's also when its settings time is not newer than the destination's (equal, or not
+    /// known on either side). A destination that has no changes of its own sets this, so that it
+    /// ends up as the source has it.
+    pub prefer_source_settings_on_tie: bool,
+}
+
+impl MergeOptions {
+    /// Set [`MergeOptions::prefer_source_settings_on_tie`].
+    #[must_use]
+    pub fn prefer_source_settings_on_tie(mut self, prefer: bool) -> Self {
+        self.prefer_source_settings_on_tie = prefer;
+        self
+    }
+}
+
+/// What is collected while the entries are merged, for what is done after all of them are.
+#[derive(Default)]
+struct Touched {
+    /// The entries whose history or contents changed, in the order they were met: the history
+    /// limits are applied to them.
+    ids: Vec<EntryId>,
+    /// The versions that were filed because they lost against the other side's version (digests,
+    /// see [version_digest]): the limits do not remove these.
+    protected: HashMap<EntryId, Vec<[u8; 32]>>,
+    /// Entries whose history changed and nothing else, with their history before: whether that is
+    /// a change is known only after the limits are applied.
+    history_only: Vec<(EntryId, History)>,
+    /// Entries that this merge added: they are as the source has them.
+    created: HashSet<EntryId>,
+}
+
+impl Touched {
+    fn push(&mut self, id: EntryId) {
+        self.ids.push(id);
+    }
 }
 
 impl Database {
@@ -166,15 +221,37 @@ impl Database {
     /// databases must have the same root group ([`MergeError::DifferentRoots`]). Merge into a
     /// copy if the destination must stay as it is when the merge fails.
     pub fn merge(&mut self, other: &Database) -> Result<MergeLog, MergeError> {
+        self.merge_with(other, &MergeOptions::default())
+    }
+
+    /// [`Database::merge`] with options.
+    pub fn merge_with(&mut self, other: &Database, options: &MergeOptions) -> Result<MergeLog, MergeError> {
         if self.root != other.root {
             return Err(MergeError::DifferentRoots(self.root, other.root));
         }
         let mut log = MergeLog::default();
-        let mut touched = Vec::new();
 
+        // a time of the source that lies in the future (a clock that is wrong, or a file made to
+        // win every comparison) is taken as now
+        let now = Times::now();
+        let clamped_source;
+        let other = match clamp_future_times(other, now, &mut log) {
+            Some(clamped) => {
+                clamped_source = clamped;
+                &clamped_source
+            }
+            None => other,
+        };
+
+        // Who refers to which attachment and icon must be true before anything is removed: a
+        // back-reference that is missing would let a deletion take data that a history version
+        // still uses.
+        self.rebuild_attachment_refs();
+
+        let mut touched = Touched::default();
         merge_icons(self, other, &mut log)?;
         merge_tree(self, other, &mut log, &mut touched);
-        merge_meta(self, other, &mut log);
+        merge_meta(self, other, options, &mut log);
         merge_deleted_objects(self, other, &mut log);
 
         // the pool, the custom icons and the references to them were copied around: bring the
@@ -182,34 +259,219 @@ impl Database {
         // that, so that an attachment ID stays what it was during the whole merge
         self.rebuild_attachment_refs();
 
-        // as for any edit, apply the history limits to what was changed
+        // As for any edit, apply the history limits to what was changed. A version that this
+        // merge filed because it lost against the other side's is not removed by them: if the
+        // limit leaves no room, the history is one version longer than allowed, until the next
+        // ordinary edit of the entry applies the limits.
         let mut seen = HashSet::new();
-        for id in touched {
-            if seen.insert(id) {
-                self.enforce_history_limits(id);
+        for id in std::mem::take(&mut touched.ids) {
+            if !seen.insert(id) {
+                continue;
+            }
+            let keep: HashSet<[u8; 32]> = touched
+                .protected
+                .get(&id)
+                .map(|digests| digests.iter().copied().collect())
+                .unwrap_or_default();
+            self.enforce_history_limits_keeping(id, &|db, version| {
+                !keep.is_empty() && keep.contains(&version_digest(db, version))
+            });
+        }
+        // a union of histories that the limits then undid is no change
+        for (id, before) in std::mem::take(&mut touched.history_only) {
+            let changed = self
+                .entries
+                .get(&id)
+                .is_some_and(|entry| entry.history.as_ref().is_none_or(|history| *history != before));
+            if changed {
+                log.events.push(MergeEvent {
+                    target: MergeEventTarget::Entry(id),
+                    event_type: MergeEventType::Updated,
+                });
             }
         }
         self.remove_unused_attachments();
 
         // what the metadata points to must exist
-        let existing = |db: &Database, uuid: Uuid| db.groups.contains_key(&GroupId::from_uuid(uuid));
+        let existing_group = |db: &Database, uuid: Uuid| db.groups.contains_key(&GroupId::from_uuid(uuid));
         if self
             .meta
             .recyclebin_uuid
-            .is_some_and(|uuid| !existing(self, uuid))
+            .is_some_and(|uuid| !existing_group(self, uuid))
         {
             self.meta.recyclebin_uuid = None;
         }
         if self
             .meta
             .entry_templates_group
-            .is_some_and(|uuid| !existing(self, uuid))
+            .is_some_and(|uuid| !existing_group(self, uuid))
         {
             self.meta.entry_templates_group = None;
+        }
+        if self
+            .meta
+            .last_selected_group
+            .is_some_and(|uuid| !existing_group(self, uuid))
+        {
+            self.meta.last_selected_group = None;
+        }
+        if self
+            .meta
+            .last_top_visible_group
+            .is_some_and(|uuid| !existing_group(self, uuid))
+        {
+            self.meta.last_top_visible_group = None;
+        }
+        let entries: HashSet<EntryId> = self.entries.keys().copied().collect();
+        for group in self.groups.values_mut() {
+            if group
+                .last_top_visible_entry
+                .is_some_and(|id| !entries.contains(&id))
+            {
+                group.last_top_visible_entry = None;
+            }
         }
 
         Ok(log)
     }
+}
+
+// ---- times in the future -----------------------------------------------------------------------
+
+/// A time that is later than this long from now is not believed.
+const FUTURE_LIMIT_HOURS: i64 = 24;
+
+/// Every time of a database that a merge compares or copies, for [clamp_future_times]: the
+/// modification and location change times of entries, their versions and groups, the times of
+/// the records of deleted objects, the times of the metadata, of custom icons and of custom data
+/// items. (The expiry, creation and access times are never compared, and an expiry in the future
+/// is what it is for.)
+fn count_future_times(db: &Database, limit: NaiveDateTime) -> usize {
+    let late = |time: &Option<NaiveDateTime>| usize::from(time.is_some_and(|time| time > limit));
+    let mut count = 0;
+    for entry in db.entries.values() {
+        count += late(&entry.times.last_modification) + late(&entry.times.location_changed);
+        count += entry
+            .custom_data
+            .values()
+            .map(|item| late(&item.last_modification_time))
+            .sum::<usize>();
+        for version in entry.history.iter().flat_map(|history| history.entries.iter()) {
+            count += late(&version.times.last_modification) + late(&version.times.location_changed);
+            count += version
+                .custom_data
+                .values()
+                .map(|item| late(&item.last_modification_time))
+                .sum::<usize>();
+        }
+    }
+    for group in db.groups.values() {
+        count += late(&group.times.last_modification) + late(&group.times.location_changed);
+        count += group
+            .custom_data
+            .values()
+            .map(|item| late(&item.last_modification_time))
+            .sum::<usize>();
+    }
+    count += db.deleted_objects.values().map(late).sum::<usize>();
+    count += db
+        .custom_icons
+        .values()
+        .map(|icon| late(&icon.last_modification_time))
+        .sum::<usize>();
+    let meta = &db.meta;
+    for time in [
+        &meta.database_name_changed,
+        &meta.database_description_changed,
+        &meta.default_username_changed,
+        &meta.master_key_changed,
+        &meta.recyclebin_changed,
+        &meta.entry_templates_group_changed,
+        &meta.settings_changed,
+    ] {
+        count += late(time);
+    }
+    count += meta
+        .custom_data
+        .values()
+        .map(|item| late(&item.last_modification_time))
+        .sum::<usize>();
+    count
+}
+
+/// The same times as [count_future_times], set to `now` where they are later than `limit`.
+fn set_future_times(db: &mut Database, limit: NaiveDateTime, now: NaiveDateTime) {
+    let fix = |time: &mut Option<NaiveDateTime>| {
+        if time.is_some_and(|t| t > limit) {
+            *time = Some(now);
+        }
+    };
+    for entry in db.entries.values_mut() {
+        fix(&mut entry.times.last_modification);
+        fix(&mut entry.times.location_changed);
+        entry
+            .custom_data
+            .values_mut()
+            .for_each(|item| fix(&mut item.last_modification_time));
+        for version in entry
+            .history
+            .iter_mut()
+            .flat_map(|history| history.entries.iter_mut())
+        {
+            fix(&mut version.times.last_modification);
+            fix(&mut version.times.location_changed);
+            version
+                .custom_data
+                .values_mut()
+                .for_each(|item| fix(&mut item.last_modification_time));
+        }
+    }
+    for group in db.groups.values_mut() {
+        fix(&mut group.times.last_modification);
+        fix(&mut group.times.location_changed);
+        group
+            .custom_data
+            .values_mut()
+            .for_each(|item| fix(&mut item.last_modification_time));
+    }
+    db.deleted_objects.values_mut().for_each(fix);
+    db.custom_icons
+        .values_mut()
+        .for_each(|icon| fix(&mut icon.last_modification_time));
+    let meta = &mut db.meta;
+    for time in [
+        &mut meta.database_name_changed,
+        &mut meta.database_description_changed,
+        &mut meta.default_username_changed,
+        &mut meta.master_key_changed,
+        &mut meta.recyclebin_changed,
+        &mut meta.entry_templates_group_changed,
+        &mut meta.settings_changed,
+    ] {
+        fix(time);
+    }
+    meta.custom_data
+        .values_mut()
+        .for_each(|item| fix(&mut item.last_modification_time));
+}
+
+/// A copy of `source` in which every time later than `now` and 24 hours is `now`, or `None` if
+/// there is none. A source whose clock is wrong, or that was made to win every comparison, would
+/// otherwise beat every edit made after it (a deletion dated in the year 3000 deletes whatever is
+/// edited later). The count of such times and a warning are put in the log.
+fn clamp_future_times(source: &Database, now: NaiveDateTime, log: &mut MergeLog) -> Option<Database> {
+    let limit = now + chrono::Duration::hours(FUTURE_LIMIT_HOURS);
+    let count = count_future_times(source, limit);
+    if count == 0 {
+        return None;
+    }
+    log.clamped_times = count;
+    log.warnings.push(format!(
+        "{count} time(s) of the source are more than {FUTURE_LIMIT_HOURS} hours in the future and were taken as {now}."
+    ));
+    let mut clamped = source.clone();
+    set_future_times(&mut clamped, limit, now);
+    Some(clamped)
 }
 
 // ---- helpers ---------------------------------------------------------------------------------
@@ -299,7 +561,7 @@ fn reparent_group(db: &mut Database, id: GroupId, new_parent: GroupId) {
 /// of the pool when nobody else uses them, and nothing may be imported before that. Then what is
 /// new is added, the entries on both sides are merged, the groups on both sides are merged and
 /// placed, and last the groups that are deleted and empty go.
-fn merge_tree(dest: &mut Database, source: &Database, log: &mut MergeLog, touched: &mut Vec<EntryId>) {
+fn merge_tree(dest: &mut Database, source: &Database, log: &mut MergeLog, touched: &mut Touched) {
     let source_groups = groups_in_order(source);
     let source_entries = entries_in_order(source);
 
@@ -414,11 +676,13 @@ fn merge_tree(dest: &mut Database, source: &Database, log: &mut MergeLog, touche
                 "Cannot add entry {} because its parent group {} does not exist in the destination database.",
                 id, imported.parent,
             ));
+            log.unplaced.push(MergeEventTarget::Entry(id));
             continue;
         };
         if let Ok(mut added) = parent.add_entry_with_id(id) {
             *added = imported;
             touched.push(id);
+            touched.created.insert(id);
             log.events.push(MergeEvent {
                 target: MergeEventTarget::Entry(id),
                 event_type: MergeEventType::Created,
@@ -431,7 +695,8 @@ fn merge_tree(dest: &mut Database, source: &Database, log: &mut MergeLog, touche
         let Some(entry) = source.entries.get(id) else {
             continue;
         };
-        if !dest.entries.contains_key(id) {
+        // what this merge added is as the source has it
+        if !dest.entries.contains_key(id) || touched.created.contains(id) {
             continue;
         }
         let imported = attachments.import_entry(dest, entry);
@@ -492,9 +757,11 @@ fn add_group(dest: &mut Database, source: &Group, log: &mut MergeLog) {
         return;
     };
     let Some(mut parent) = dest.group_mut(parent_id) else {
+        log.unplaced.push(MergeEventTarget::Group(source.id));
         return;
     };
     let Ok(mut group) = parent.add_group_with_id(source.id) else {
+        log.unplaced.push(MergeEventTarget::Group(source.id));
         return;
     };
     group.times = source.times.clone();
@@ -537,6 +804,7 @@ fn merge_groups(dest: &mut Database, source: &Database, source_groups: &[GroupId
                 "Cannot move group {} to group {} because the group does not exist in the destination database.",
                 id, there_parent,
             ));
+            log.unplaced.push(MergeEventTarget::Group(id));
         }
         let choices = if there_wins && there_exists {
             [there_parent, here_parent, here_parent]
@@ -555,8 +823,13 @@ fn merge_groups(dest: &mut Database, source: &Database, source_groups: &[GroupId
 
     // no group may end up inside itself: of the moves that make a cycle, the oldest is undone
     // (which one it is does not depend on which side is the destination)
+    let place_of: HashMap<GroupId, usize> = places
+        .iter()
+        .enumerate()
+        .map(|(i, place)| (place.id, i))
+        .collect();
     let parent_after = |dest: &Database, places: &[Place], id: GroupId| -> Option<GroupId> {
-        match places.iter().find(|place| place.id == id) {
+        match place_of.get(&id).and_then(|&i| places.get(i)) {
             Some(place) => place.choices.get(place.taken).copied(),
             None => dest.groups.get(&id).and_then(|group| group.parent),
         }
@@ -764,7 +1037,7 @@ fn copy_entry_content(to: &mut Entry, from: &Entry) {
 
 /// Merge the source's version of an entry (already pointing at attachments of the destination)
 /// into the destination's entry.
-fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: &mut Vec<EntryId>) {
+fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: &mut Touched) {
     let id = source.id;
     let Some(here) = dest.entries.get(&id) else {
         return;
@@ -795,6 +1068,7 @@ fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: 
                 "Cannot move entry {} to group {} because the group does not exist in the destination database.",
                 id, source.parent,
             ));
+            log.unplaced.push(MergeEventTarget::Entry(id));
         }
     }
     if let Some(entry) = dest.entries.get_mut(&id) {
@@ -846,11 +1120,20 @@ fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: 
     // a loser whose contents the winner's history holds (the very version, or one that only
     // differs in its times: a move, or a change that was undone) is no conflict: that side just
     // lacks later edits, and nothing is lost, so there is nothing to file
-    let in_history = winner_history
-        .entries
-        .iter()
-        .any(|version| are_versions_identical(dest, version, &loser) || !states_differ(dest, version, &loser));
+    let loser_digest = version_digest(dest, &loser);
+    let loser_content = content_digest(dest, &loser);
+    let in_history = winner_history.entries.iter().any(|version| {
+        let content = content_digest(dest, version);
+        version_digest_with(content, version) == loser_digest
+            || (content == loser_content
+                && version.times.expiry == loser.times.expiry
+                && version.times.expires == loser.times.expires)
+    });
     let loser_differs = differ && !in_history;
+    if differ {
+        // the limits of the history do not take away the version that lost
+        touched.protected.entry(id).or_default().push(loser_digest);
+    }
     let represented = !differ || in_history;
 
     // the history: both united, with the loser filed
@@ -886,10 +1169,8 @@ fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: 
             },
         });
     } else if history_changed {
-        log.events.push(MergeEvent {
-            target: MergeEventTarget::Entry(id),
-            event_type: MergeEventType::Updated,
-        });
+        // an event only if the history is still different once the limits are applied
+        touched.history_only.push((id, here_history.clone()));
     }
     if history_changed {
         if let Some(entry) = dest.entries.get_mut(&id) {
@@ -902,21 +1183,25 @@ fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: 
 /// Whether every version of `other` is in `history` already (identical, see
 /// [are_versions_identical]).
 fn history_covers(db: &Database, history: &History, other: &History) -> bool {
-    other.entries.iter().all(|version| {
-        history
-            .entries
-            .iter()
-            .any(|existing| are_versions_identical(db, existing, version))
-    })
+    let have: HashSet<[u8; 32]> = history
+        .entries
+        .iter()
+        .map(|version| version_digest(db, version))
+        .collect();
+    other
+        .entries
+        .iter()
+        .all(|version| have.contains(&version_digest(db, version)))
 }
 
 /// Insert `entry` into `history` in modification-time order unless the history already has this
 /// very version (see [are_versions_identical]). Returns `true` if the entry was added.
 fn insert_into_history(db: &Database, history: &mut History, entry: &Entry, log: &mut MergeLog) -> bool {
+    let wanted = version_digest(db, entry);
     let already_present = history
         .entries
         .iter()
-        .any(|existing| are_versions_identical(db, existing, entry));
+        .any(|existing| version_digest(db, existing) == wanted);
     if already_present {
         return false;
     }
@@ -952,9 +1237,11 @@ fn insert_into_history(db: &Database, history: &mut History, entry: &Entry, log:
 /// one of the histories has such versions they keep their order; where both have versions the
 /// other lacks, they are put in an order that depends on the versions only, so that merging in
 /// either direction gives the same history.
+///
+/// The work is linear in the number of versions: they are compared by their digests.
 fn merge_history(db: &Database, dest: &History, source: &History, log: &mut MergeLog) -> History {
     // the versions by time, each with the ones from the destination and the ones from the source
-    type Bucket = (Vec<Entry>, Vec<Entry>);
+    type Bucket = (Vec<([u8; 32], Entry)>, Vec<([u8; 32], Entry)>);
     let mut buckets: BTreeMap<Option<NaiveDateTime>, Bucket> = BTreeMap::new();
 
     for (entries, from_source, which) in [
@@ -971,44 +1258,56 @@ fn merge_history(db: &Database, dest: &History, source: &History, log: &mut Merg
                 ));
                 version.times.last_modification = Some(Times::epoch());
             }
+            let digest = version_digest(db, &version);
             let bucket = buckets.entry(version.times.last_modification).or_default();
             if from_source {
-                bucket.1.push(version);
+                bucket.1.push((digest, version));
             } else {
-                bucket.0.push(version);
+                bucket.0.push((digest, version));
             }
         }
     }
 
     let mut entries: Vec<Entry> = Vec::new();
     for (time, (from_dest, from_source)) in buckets {
-        let in_dest = |version: &Entry| from_dest.iter().any(|v| are_versions_identical(db, v, version));
-        let in_source = |version: &Entry| from_source.iter().any(|v| are_versions_identical(db, v, version));
-        let only_dest = from_dest.iter().any(|v| !in_source(v));
-        let only_source = from_source.iter().any(|v| !in_dest(v));
+        let in_dest: HashSet<[u8; 32]> = from_dest.iter().map(|(digest, _)| *digest).collect();
+        let in_source: HashSet<[u8; 32]> = from_source.iter().map(|(digest, _)| *digest).collect();
+        let only_dest = from_dest.iter().any(|(digest, _)| !in_source.contains(digest));
+        let only_source = from_source.iter().any(|(digest, _)| !in_dest.contains(digest));
 
-        let mut all: Vec<Entry> = from_dest.clone();
-        all.extend(from_source.iter().filter(|v| !in_dest(v)).cloned());
-        if only_dest && only_source {
-            // both sides have versions of this time that the other lacks
-            all.sort_by_cached_key(|version| canonical_key(db, version));
+        let mut all: Vec<([u8; 32], Entry)> = from_dest;
+        all.extend(
+            from_source
+                .into_iter()
+                .filter(|(digest, _)| !in_dest.contains(digest)),
+        );
+        let diverged = only_dest && only_source;
+        if diverged {
+            // both sides have versions of this time that the other lacks: an order that does not
+            // depend on which side is the destination
+            all.sort_by_cached_key(|(digest, version)| (canonical_key(db, version), *digest));
         }
 
-        let mut kept: Vec<Entry> = Vec::with_capacity(all.len());
-        for version in all {
-            if kept.iter().any(|k| are_versions_identical(db, k, &version)) {
+        let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(all.len());
+        let mut contents: HashSet<[u8; 32]> = HashSet::new();
+        let mut first_id = None;
+        for (digest, version) in all {
+            if !seen.insert(digest) {
                 continue;
             }
-            if kept.iter().any(|k| entries_differ(db, k, &version)) && only_dest && only_source {
-                log.warnings.push(format!(
-                    "History entries for {} have the same modification timestamp {} but have diverged.",
-                    version.id(),
-                    time.map_or_else(|| "(none)".to_string(), |t| t.to_string()),
-                ));
+            if diverged {
+                contents.insert(content_digest(db, &version));
+                first_id.get_or_insert(version.id());
             }
-            kept.push(version);
+            entries.push(version);
         }
-        entries.extend(kept);
+        if let (true, Some(id)) = (contents.len() > 1, first_id) {
+            log.warnings.push(format!(
+                "History entries for {} have the same modification timestamp {} but have diverged.",
+                id,
+                time.map_or_else(|| "(none)".to_string(), |t| t.to_string()),
+            ));
+        }
     }
 
     History { entries }
@@ -1218,19 +1517,39 @@ fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog)
 /// Every value that has its own change timestamp is taken from `source` when that timestamp is
 /// newer. The color only has the settings timestamp. Custom data items are merged one by one, by
 /// their own modification times where available. Custom icons are handled by `merge_icons`.
-fn merge_meta(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) {
+fn merge_meta(dest_db: &mut Database, source_db: &Database, options: &MergeOptions, log: &mut MergeLog) {
     let source = &source_db.meta;
     let mut updated = Vec::new();
 
     let dest = &mut dest_db.meta;
-    let source_settings_newer = source.settings_changed > dest.settings_changed;
+    // The settings that have no time of their own go with the time of the settings: the source's
+    // are taken when that is newer, and, when the times are equal or not known, if the options
+    // say so (a destination without changes of its own). Where the destination's time is newer,
+    // its settings stay.
+    let take_settings = source.settings_changed > dest.settings_changed
+        || (dest.settings_changed <= source.settings_changed && options.prefer_source_settings_on_tie);
 
-    if source_settings_newer {
+    if take_settings {
         if dest.color != source.color {
             dest.color = source.color.clone();
             updated.push(MetaField::Color);
         }
-        dest.settings_changed = source.settings_changed;
+        let changed = dest.maintenance_history_days != source.maintenance_history_days
+            || dest.master_key_change_rec != source.master_key_change_rec
+            || dest.master_key_change_force != source.master_key_change_force
+            || dest.memory_protection != source.memory_protection
+            || dest.history_max_items != source.history_max_items
+            || dest.history_max_size != source.history_max_size;
+        if changed {
+            dest.maintenance_history_days = source.maintenance_history_days;
+            dest.master_key_change_rec = source.master_key_change_rec;
+            dest.master_key_change_force = source.master_key_change_force;
+            dest.memory_protection = source.memory_protection.clone();
+            dest.history_max_items = source.history_max_items;
+            dest.history_max_size = source.history_max_size;
+            updated.push(MetaField::Settings);
+        }
+        dest.settings_changed = dest.settings_changed.max(source.settings_changed);
     }
 
     if source.database_name_changed > dest.database_name_changed {
@@ -1337,7 +1656,7 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) 
                 // a destination item with a timestamp was written by a newer program - keep it
                 (Some(_), None) => false,
                 (None, Some(_)) => true,
-                (None, None) => source_settings_newer,
+                (None, None) => take_settings,
             },
         };
 
@@ -1435,50 +1754,146 @@ fn have_groups_diverged(a: &Group, b: &Group) -> bool {
     !a.eq(&b)
 }
 
+/// What a digest is made of: every piece is put in with its length, so that two different
+/// sequences of pieces never give the same bytes.
+struct DigestInput(sha2::Sha256);
+
+impl DigestInput {
+    fn new() -> Self {
+        use sha2::Digest;
+        Self(sha2::Sha256::new())
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        use sha2::Digest;
+        self.0.update((bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+
+    fn put_time(&mut self, time: Option<NaiveDateTime>) {
+        match time {
+            Some(time) => {
+                self.put(&[1]);
+                self.put(&time.and_utc().timestamp().to_le_bytes());
+                self.put(&time.and_utc().timestamp_subsec_nanos().to_le_bytes());
+            }
+            None => self.put(&[0]),
+        }
+    }
+
+    fn finish(self) -> [u8; 32] {
+        use sha2::Digest;
+        self.0.finalize().into()
+    }
+}
+
+/// A digest of everything an entry holds that is not a time, not where it is and not its
+/// history: two entries have the same digest exactly when [entries_differ] says they do not
+/// differ. Attachments count by name and by what they hold (and whether it is protected), not by
+/// their IDs. The fields are written out one by one, so that a field added to `Entry` is a
+/// compile error here until it is decided whether it is part of an entry's contents.
+fn content_digest(db: &Database, entry: &Entry) -> [u8; 32] {
+    let Entry {
+        id: _,
+        parent: _,
+        fields,
+        autotype,
+        tags,
+        times: _,
+        custom_data,
+        icon,
+        fallback_icon_id,
+        foreground_color,
+        background_color,
+        override_url,
+        quality_check,
+        attachments,
+        previous_parent_group: _,
+        history: _,
+    } = entry;
+    let mut input = DigestInput::new();
+
+    // the order of the fields does not matter to the equality of the maps, so not here either
+    let mut names: Vec<&String> = fields.keys().collect();
+    names.sort();
+    for name in names {
+        if let Some(value) = fields.get(name) {
+            input.put(name.as_bytes());
+            input.put(&[u8::from(value.is_protected())]);
+            input.put(value.get().as_bytes());
+        }
+    }
+    input.put(b"tags");
+    for tag in tags {
+        input.put(tag.as_bytes());
+    }
+    input.put(b"attachments");
+    for (name, id) in attachments {
+        input.put(name.as_bytes());
+        match db.attachments.get(id) {
+            Some(attachment) => {
+                input.put(&[u8::from(attachment.data.is_protected())]);
+                input.put(attachment.data.get());
+            }
+            None => {
+                input.put(b"missing");
+                input.put(id.to_string().as_bytes());
+            }
+        }
+    }
+    input.put(b"custom data");
+    let mut keys: Vec<&String> = custom_data.keys().collect();
+    keys.sort();
+    for key in keys {
+        input.put(key.as_bytes());
+        input.put(format!("{:?}", custom_data.get(key)).as_bytes());
+    }
+
+    // What other programs write for what a file leaves out (KeePassXC saves every entry with
+    // the first icon and an enabled Auto-Type block): the same entry, not a change.
+    let icon = icon.clone().unwrap_or(Icon::BuiltIn(0));
+    let mut autotype = autotype.clone().unwrap_or(AutoType {
+        enabled: true,
+        ..AutoType::default()
+    });
+    if autotype.default_sequence.as_deref() == Some("") {
+        autotype.default_sequence = None;
+    }
+    input.put(
+        format!(
+            "{autotype:?}|{icon:?}|{fallback_icon_id:?}|{foreground_color:?}|{background_color:?}|{override_url:?}|{quality_check:?}"
+        )
+        .as_bytes(),
+    );
+    input.finish()
+}
+
+/// A digest of a history version: its contents (see [content_digest]) and the times a file stores
+/// for a version, which are the last modification time, the creation time, the expiry time and
+/// flag, and the time of the last location change (not the last access time and the usage count,
+/// which change when an entry is only looked at). Two versions are the same version when their
+/// digests are equal, see [are_versions_identical].
+fn version_digest(db: &Database, entry: &Entry) -> [u8; 32] {
+    version_digest_with(content_digest(db, entry), entry)
+}
+
+/// [version_digest] for an entry whose [content_digest] is known.
+fn version_digest_with(content: [u8; 32], entry: &Entry) -> [u8; 32] {
+    let mut input = DigestInput::new();
+    input.put(&content);
+    input.put_time(entry.times.last_modification);
+    input.put_time(entry.times.creation);
+    input.put_time(Some(entry.times.expiry));
+    input.put(format!("{:?}", entry.times.expires).as_bytes());
+    input.put_time(entry.times.location_changed);
+    input.finish()
+}
+
 /// Whether two entries hold different contents: everything but their times (the expiry too is
 /// left out here, see [states_differ]), their location and their history. Attachments are
 /// compared by name and by what they hold, not by their IDs.
 fn entries_differ(db: &Database, a: &Entry, b: &Entry) -> bool {
-    if a.attachments.len() != b.attachments.len() {
-        return true;
-    }
-    for ((name_a, id_a), (name_b, id_b)) in a.attachments.iter().zip(b.attachments.iter()) {
-        if name_a != name_b {
-            return true;
-        }
-        let same = match (db.attachments.get(id_a), db.attachments.get(id_b)) {
-            (Some(x), Some(y)) => x.data == y.data,
-            (None, None) => id_a == id_b,
-            _ => false,
-        };
-        if !same {
-            return true;
-        }
-    }
-
-    let strip = |entry: &Entry| {
-        let mut entry = entry.clone();
-        entry.times = Times::default();
-        entry.history = None;
-        entry.attachments.clear();
-        entry.parent = a.parent;
-        entry.previous_parent_group = a.previous_parent_group;
-        // What other programs write for what a file leaves out (KeePassXC saves every entry with
-        // the first icon and an enabled Auto-Type block): the same entry, not a change.
-        if entry.icon.is_none() {
-            entry.icon = Some(Icon::BuiltIn(0));
-        }
-        let mut autotype = entry.autotype.take().unwrap_or(AutoType {
-            enabled: true,
-            ..AutoType::default()
-        });
-        if autotype.default_sequence.as_deref() == Some("") {
-            autotype.default_sequence = None;
-        }
-        entry.autotype = Some(autotype);
-        entry
-    };
-    strip(a) != strip(b)
+    content_digest(db, a) != content_digest(db, b)
 }
 
 /// Whether two current versions of an entry are different: they hold different contents, or
@@ -1487,20 +1902,11 @@ fn states_differ(db: &Database, a: &Entry, b: &Entry) -> bool {
     entries_differ(db, a, b) || a.times.expiry != b.times.expiry || a.times.expires != b.times.expires
 }
 
-/// Whether two history versions are the same version: they have the same last modification
-/// time and are equal in everything a file stores for a version except the last access time and
-/// the usage count (which change when an entry is only looked at). That is the contents, as
-/// [entries_differ] compares them, and also the creation time, the expiry time, the
-/// expires flag and the time of the last location change.
-///
-/// The location itself (the group) is not compared: a move keeps the time and the contents.
+/// Whether two history versions are the same version: see [version_digest]. The location itself
+/// (the group) is not compared: a move keeps the time and the contents.
+#[cfg(test)]
 fn are_versions_identical(db: &Database, a: &Entry, b: &Entry) -> bool {
-    a.times.last_modification == b.times.last_modification
-        && a.times.creation == b.times.creation
-        && a.times.expiry == b.times.expiry
-        && a.times.expires == b.times.expires
-        && a.times.location_changed == b.times.location_changed
-        && !entries_differ(db, a, b)
+    version_digest(db, a) == version_digest(db, b)
 }
 
 /// Check if two entries hold different contents, ignoring their timestamps and location. (Attachments
@@ -3833,7 +4239,8 @@ mod merge_tests {
         for (max_items, max_size, expected) in [
             (Some(2), None, vec!["v40", "dest"]),
             (Some(1), None, vec!["dest"]),
-            (Some(0), None, vec![]),
+            // the version that lost is kept over the limit
+            (Some(0), None, vec!["dest"]),
             // each version takes about 8 bytes ("Title" and its value): room for two
             (None, Some(20), vec!["v40", "dest"]),
             (Some(10), Some(1000), vec!["v10", "v20", "v30", "v40", "dest"]),
