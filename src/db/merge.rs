@@ -1225,7 +1225,7 @@ fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: 
 }
 
 /// Whether every version of `other` is in `history` already (identical, see
-/// [are_versions_identical]).
+/// [version_digest]).
 fn history_covers(db: &Database, history: &History, other: &History) -> bool {
     let have: HashSet<[u8; 32]> = history
         .entries
@@ -1239,7 +1239,7 @@ fn history_covers(db: &Database, history: &History, other: &History) -> bool {
 }
 
 /// Insert `entry` into `history` in modification-time order unless the history already has this
-/// very version (see [are_versions_identical]). Returns `true` if the entry was added.
+/// very version (see [version_digest]). Returns `true` if the entry was added.
 fn insert_into_history(db: &Database, history: &mut History, entry: &Entry, log: &mut MergeLog) -> bool {
     let wanted = version_digest(db, entry);
     let already_present = history
@@ -1271,7 +1271,7 @@ fn insert_into_history(db: &Database, history: &mut History, entry: &Entry, log:
 /// Neither history has to be in order to begin with. A version without a modification time is
 /// taken as the oldest possible (it gets the epoch as its time, with a warning). Two versions are the same, and the
 /// second one is dropped, only when they are identical in everything a file stores for a version
-/// except the last access time and the usage count (see [are_versions_identical]): the same
+/// except the last access time and the usage count (see [version_digest]): the same
 /// modification time and contents, and also the same creation, expiry and location change
 /// times and expiry flag. That holds for two versions of one history as well as for versions of
 /// the two histories: a version is never dropped for being like another that differs in one of
@@ -1916,7 +1916,7 @@ fn content_digest(db: &Database, entry: &Entry) -> [u8; 32] {
 /// for a version, which are the last modification time, the creation time, the expiry time and
 /// flag, and the time of the last location change (not the last access time and the usage count,
 /// which change when an entry is only looked at). Two versions are the same version when their
-/// digests are equal, see [are_versions_identical].
+/// digests are equal, see [version_digest].
 fn version_digest(db: &Database, entry: &Entry) -> [u8; 32] {
     version_digest_with(content_digest(db, entry), entry)
 }
@@ -1944,13 +1944,6 @@ fn entries_differ(db: &Database, a: &Entry, b: &Entry) -> bool {
 /// expire differently.
 fn states_differ(db: &Database, a: &Entry, b: &Entry) -> bool {
     entries_differ(db, a, b) || a.times.expiry != b.times.expiry || a.times.expires != b.times.expires
-}
-
-/// Whether two history versions are the same version: see [version_digest]. The location itself
-/// (the group) is not compared: a move keeps the time and the contents.
-#[cfg(test)]
-fn are_versions_identical(db: &Database, a: &Entry, b: &Entry) -> bool {
-    version_digest(db, a) == version_digest(db, b)
 }
 
 /// Check if two entries hold different contents, ignoring their timestamps and location. (Attachments
@@ -4337,7 +4330,7 @@ mod merge_tests {
 
     /// Whether two versions are the same version: the same modification time, the same contents
     /// and the same times a file stores for a version, apart from the last access time and the
-    /// usage count. (Written out here, apart from `are_versions_identical`.)
+    /// usage count. (Written out here, apart from `version_digest`.)
     fn same_version(a: &Entry, b: &Entry) -> bool {
         let (ta, tb) = (&a.times, &b.times);
         ta.last_modification == tb.last_modification
