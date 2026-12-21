@@ -2138,19 +2138,43 @@ struct Mode {
     base_aware: bool,
 }
 
-/// Put times far in the future into a database, a few places at random.
-fn put_future_times(db: &mut Database, rng: &mut Rng) {
+/// The latest time that a merge in the property tests believes: the pinned clock and a day.
+fn believed_until() -> NaiveDateTime {
+    at(PROPERTY_CLOCK + 24 * 3600)
+}
+
+/// Put times far in the future into a database, a few places at random. `taken` holds the places
+/// that were used (on the other side too): two times that are not believed are equal, and a tie is
+/// decided for the destination, so the two sides do not both put one into the same place.
+fn put_future_times(db: &mut Database, rng: &mut Rng, taken: &mut HashSet<String>) {
     let future = Some(at(YEAR_3000));
     for _ in 0..1 + rng.below(3) {
         let entries = sorted_entries(db);
         let groups = sorted_groups(db);
-        match rng.below(5) {
+        match rng.below(7) {
             0 => {
                 let id = entries[rng.below(entries.len())];
-                db.entries.get_mut(&id).unwrap().times.last_modification = future;
+                if taken.insert(format!("entry {} and its history", id)) {
+                    db.entries.get_mut(&id).unwrap().times.last_modification = future;
+                }
+            }
+            5 => {
+                let id = entries[rng.below(entries.len())];
+                if taken.insert(format!("entry {} location", id)) {
+                    db.entries.get_mut(&id).unwrap().times.location_changed = future;
+                }
+            }
+            6 => {
+                let id = groups[rng.below(groups.len())];
+                if taken.insert(format!("group {} location", id)) {
+                    db.groups.get_mut(&id).unwrap().times.location_changed = future;
+                }
             }
             1 => {
                 let id = entries[rng.below(entries.len())];
+                if !taken.insert(format!("entry {} and its history", id)) {
+                    continue;
+                }
                 if let Some(history) = db.entries.get_mut(&id).unwrap().history.as_mut() {
                     // the newest version: a history stays in the order of its times
                     if let Some(newest) = history.entries.last_mut() {
@@ -2162,6 +2186,9 @@ fn put_future_times(db: &mut Database, rng: &mut Rng) {
                 // (a change of the entry: its modification time says so, in a second that no
                 // operation of the case uses)
                 let id = entries[rng.below(entries.len())];
+                if !taken.insert(format!("entry {} and its history", id)) {
+                    continue;
+                }
                 let entry = db.entries.get_mut(&id).unwrap();
                 entry.custom_data.insert(
                     "k".to_string(),
@@ -2174,11 +2201,15 @@ fn put_future_times(db: &mut Database, rng: &mut Rng) {
             }
             3 => {
                 let id = groups[rng.below(groups.len())];
-                db.groups.get_mut(&id).unwrap().times.last_modification = future;
+                if taken.insert(format!("group {}", id)) {
+                    db.groups.get_mut(&id).unwrap().times.last_modification = future;
+                }
             }
             _ => {
-                for time in db.deleted_objects.values_mut() {
-                    *time = future;
+                if taken.insert("deletion records".to_string()) {
+                    for time in db.deleted_objects.values_mut() {
+                        *time = future;
+                    }
                 }
             }
         }
@@ -2210,10 +2241,15 @@ fn options_for(
 
 /// Run one case of the property test: random operations on two copies of a database, then the
 /// merges. Returns the problems found, each with its kind.
+/// The pinned clock of the property tests.
+const PROPERTY_CLOCK: i64 = 20_000;
+
 fn check_random_case(case: u64, moves: EntryMoves, mode: Mode) -> Vec<(&'static str, String)> {
     // the clock is pinned: nothing here may depend on the wall clock moving between two merges
-    // (the times that are clamped are set to "now", and two merges a second apart would differ)
-    clocked(20_000, || check_random_case_at_a_fixed_time(case, moves, mode))
+    // (what is believed depends on "now", and two merges a second apart would differ)
+    clocked(PROPERTY_CLOCK, || {
+        check_random_case_at_a_fixed_time(case, moves, mode)
+    })
 }
 
 fn check_random_case_at_a_fixed_time(case: u64, moves: EntryMoves, mode: Mode) -> Vec<(&'static str, String)> {
@@ -2242,8 +2278,15 @@ fn check_random_case_at_a_fixed_time(case: u64, moves: EntryMoves, mode: Mode) -
         let what = random_operation(db, &mut rng, t, moves);
         operations.push(format!("{} {}", if *is_b { "B" } else { "A" }, what));
     }
-    if mode.future && rng.below(2) == 0 {
-        put_future_times(&mut a, &mut rng);
+    // implausible times on either side, or on both
+    if mode.future {
+        let mut taken = HashSet::new();
+        if rng.below(2) == 0 {
+            put_future_times(&mut a, &mut rng, &mut taken);
+        }
+        if rng.below(2) == 0 {
+            put_future_times(&mut b, &mut rng, &mut taken);
+        }
     }
     a.assert_refs_consistent();
     b.assert_refs_consistent();
@@ -2329,9 +2372,17 @@ fn check_random_case_at_a_fixed_time(case: u64, moves: EntryMoves, mode: Mode) -
                 if let (MergeEventTarget::Entry(id), MergeEventType::Conflict { .. }) =
                     (&event.target, &event.event_type)
                 {
+                    // (a time that lies far in the future is not believed: it is as unknown)
                     let (here, there) = (
-                        dest.entries.get(id).and_then(|e| e.times.last_modification),
-                        source.entries.get(id).and_then(|e| e.times.last_modification),
+                        dest.entries
+                            .get(id)
+                            .and_then(|e| e.times.last_modification)
+                            .filter(|t| *t <= believed_until()),
+                        source
+                            .entries
+                            .get(id)
+                            .and_then(|e| e.times.last_modification)
+                            .filter(|t| *t <= believed_until()),
                     );
                     let loser_unchanged = if there > here {
                         unchanged_dest.contains(id)
@@ -2362,6 +2413,16 @@ fn check_random_case_at_a_fixed_time(case: u64, moves: EntryMoves, mode: Mode) -
             let mut kept = side.clone();
             kept.merge_with(&older, &options).unwrap();
             for (id, digest) in side.current_state_digests() {
+                // (an entry dated far in the future is as unknown: the older copy is believed
+                // over it, and what it had is then in the history of the entry)
+                if side
+                    .entries
+                    .get(&id)
+                    .and_then(|e| e.times.last_modification)
+                    .is_some_and(|t| t > believed_until())
+                {
+                    continue;
+                }
                 if kept.current_state_digests().get(&id) != Some(&digest) {
                     report(
                         "rollback",
@@ -2716,27 +2777,31 @@ fn versions_that_lost_nothing_are_trimmed_as_always() {
 
 const YEAR_3000: i64 = 32_503_680_000;
 
-/// A deletion record dated in the year 3000 is taken as now: it does not delete what was edited
-/// after now (by a clock that is ahead), and the record the destination keeps does not hold the
-/// far date.
+/// A deletion record dated in the year 3000 deletes nothing: a deletion is never believed on the
+/// strength of a time that is not believed, whatever the entry was edited at, and the record is
+/// not kept for an entry that is alive. A real deletion still deletes.
 #[test]
-fn a_deletion_far_in_the_future_does_not_beat_a_later_edit() {
-    let base = standard();
-    let mut dest = base.clone();
-    edit(&mut dest, E1, "edited", 7000);
-    let mut source = base;
-    source.entry_mut(eid(E1)).unwrap().remove();
-    source.deleted_objects.insert(eid(E1).uuid(), Some(at(YEAR_3000)));
-    let mut m = dest.clone();
-    let log = clocked(6000, || m.merge(&source).unwrap());
-    assert_eq!(log.clamped_times, 1);
-    assert!(
-        m.entries.contains_key(&eid(E1)),
-        "the entry edited after `now` survives"
-    );
-    assert_eq!(title(&m, E1), "edited");
-    assert!(!m.deleted_objects.contains_key(&eid(E1).uuid()));
-    assert!(log.warnings.iter().any(|w| w.contains("in the future")));
+fn a_deletion_far_in_the_future_deletes_nothing() {
+    for edit_time in [3000, 5000, 7000] {
+        let base = standard();
+        let mut dest = base.clone();
+        edit(&mut dest, E1, "edited", edit_time);
+        let mut source = base;
+        source.entry_mut(eid(E1)).unwrap().remove();
+        source.deleted_objects.insert(eid(E1).uuid(), Some(at(YEAR_3000)));
+        let mut m = dest.clone();
+        let log = clocked(6000, || m.merge(&source).unwrap());
+        assert_eq!(log.implausible_times, 1, "edit at {}", edit_time);
+        assert!(m.entries.contains_key(&eid(E1)), "edit at {}", edit_time);
+        assert_eq!(title(&m, E1), "edited");
+        assert!(!m.deleted_objects.contains_key(&eid(E1).uuid()));
+        assert!(log.warnings.iter().any(|w| w.contains("in the future")));
+        // merged twice, and the other way round: the same
+        let mut again = m.clone();
+        let second = clocked(6000, || again.merge(&source).unwrap());
+        assert!(second.events.is_empty());
+        assert!(again == m);
+    }
 
     // a real deletion (not in the future) still deletes
     let mut source = standard();
@@ -2745,57 +2810,107 @@ fn a_deletion_far_in_the_future_does_not_beat_a_later_edit() {
     let mut m = standard();
     edit(&mut m, E1, "edited", 5000);
     let log = clocked(6000, || m.merge(&source).unwrap());
-    assert_eq!(log.clamped_times, 0);
+    assert_eq!(log.implausible_times, 0);
     assert!(!m.entries.contains_key(&eid(E1)));
 }
 
-/// A modification time far in the future does not win every later edit: it is taken as now, so
-/// an edit of the destination made after `now`... is not older than it; and what is written is
-/// the clamped time.
+/// The same for an entry whose own time is far in the future: a deletion is not believed against
+/// it either, from either side, and so for a group.
 #[test]
-fn a_modification_far_in_the_future_is_taken_as_now() {
+fn an_entry_or_group_dated_far_in_the_future_is_not_deleted_by_a_real_deletion() {
+    let mut alive = standard();
+    alive.entries.get_mut(&eid(E1)).unwrap().times.last_modification = Some(at(YEAR_3000));
+    alive.groups.get_mut(&gid(G2)).unwrap().times.last_modification = Some(at(YEAR_3000));
+    let mut deleted = standard();
+    deleted.entry_mut(eid(E1)).unwrap().remove();
+    deleted.group_mut(gid(G2)).unwrap().remove();
+    deleted.deleted_objects.insert(eid(E1).uuid(), Some(at(5000)));
+    deleted.deleted_objects.insert(gid(G2).uuid(), Some(at(5000)));
+    let (m, _) = clocked(6000, || merged(&alive, &deleted));
+    assert!(m.entries.contains_key(&eid(E1)));
+    assert!(m.groups.contains_key(&gid(G2)));
+    // the other way round the deletion is not applied and the entry is added back, as alive
+    let (m, _) = clocked(6000, || merged(&deleted, &alive));
+    assert!(m.entries.contains_key(&eid(E1)));
+    assert!(m.groups.contains_key(&gid(G2)));
+}
+
+/// A modification far in the future loses to every real edit, in both directions, whatever the
+/// time of the real one: the far-future version is the loser, filed in the history, and the entry
+/// has the winner's own times. Nothing is rewritten.
+#[test]
+fn a_modification_far_in_the_future_loses_to_every_real_edit() {
     let base = standard();
-    let dest = base.clone();
-    let mut source = base;
-    set_current(&mut source, E1, YEAR_3000, "future");
-    let mut m = dest.clone();
-    let log = clocked(6000, || m.merge(&source).unwrap());
-    assert_eq!(log.clamped_times, 1);
+    let mut future = base.clone();
+    set_current(&mut future, E1, YEAR_3000, "future");
+    for real_time in [20, 5000, 7000] {
+        let mut real = base.clone();
+        edit(&mut real, E1, "real", real_time);
+        // the far-future version is the source
+        let mut m = real.clone();
+        let log = clocked(6000, || m.merge(&future).unwrap());
+        assert_eq!(log.implausible_times, 1);
+        assert_eq!(title(&m, E1), "real", "real edit at {}", real_time);
+        assert_eq!(entry(&m, E1).times.last_modification, Some(at(real_time)));
+        assert!(history_titles(&m, E1).contains(&"future".to_string()));
+        assert_eq!(
+            conflicts_in(&log),
+            1,
+            "the far-future version is a conflict's loser"
+        );
+        // ... and the destination
+        let mut m = future.clone();
+        let log = clocked(6000, || m.merge(&real).unwrap());
+        assert_eq!(log.implausible_times, 0, "the source has none: {:?}", log);
+        assert_eq!(title(&m, E1), "real", "real edit at {}", real_time);
+        assert_eq!(entry(&m, E1).times.last_modification, Some(at(real_time)));
+        assert!(history_titles(&m, E1).contains(&"future".to_string()));
+        // merged twice: the same
+        let mut again = m.clone();
+        let second = clocked(6000, || again.merge(&real).unwrap());
+        assert!(second.events.is_empty(), "{:?}", second.events);
+        assert!(again == m);
+    }
+    // two far-future times are equal: the destination's stays, and the other is filed
+    let mut also_future = base.clone();
+    set_current(&mut also_future, E1, YEAR_3000 + 100, "also future");
+    let mut m = future.clone();
+    let log = clocked(6000, || m.merge(&also_future).unwrap());
     assert_eq!(title(&m, E1), "future");
-    assert_eq!(entry(&m, E1).times.last_modification, Some(at(6000)));
-    // and an edit of the destination that is newer than the clamped time wins
-    let mut dest = dest;
-    edit(&mut dest, E1, "later", 7000);
-    let mut m = dest.clone();
-    clocked(6000, || m.merge(&source).unwrap());
-    assert_eq!(title(&m, E1), "later");
+    assert!(history_titles(&m, E1).contains(&"also future".to_string()));
+    assert!(log.warnings.iter().any(|w| w.contains("at the same time")));
 }
 
-/// A location change time far in the future does not decide the parent for ever.
+/// A location change far in the future does not decide the parent: the real move does, in both
+/// directions, and the entry keeps the real time of it.
 #[test]
-fn a_move_far_in_the_future_is_taken_as_now() {
+fn a_move_far_in_the_future_loses_to_every_real_move() {
     let base = standard();
-    let mut dest = base.clone();
-    move_entry(&mut dest, E1, G11, 7000);
-    let mut source = base;
-    move_entry(&mut source, E1, G2, YEAR_3000);
-    let mut m = dest.clone();
-    let log = clocked(6000, || m.merge(&source).unwrap());
-    assert!(log.clamped_times >= 1);
-    assert_eq!(entry(&m, E1).parent, gid(G11), "the later real move wins");
-    assert_eq!(entry(&m, E1).times.location_changed, Some(at(7000)));
+    let mut real = base.clone();
+    move_entry(&mut real, E1, G11, 7000);
+    let mut future = base;
+    move_entry(&mut future, E1, G2, YEAR_3000);
+    for (dest, source) in [(&real, &future), (&future, &real)] {
+        let mut m = dest.clone();
+        clocked(6000, || m.merge(source).unwrap());
+        assert_eq!(entry(&m, E1).parent, gid(G11), "the real move wins");
+        assert_eq!(entry(&m, E1).times.location_changed, Some(at(7000)));
+    }
 }
 
-/// Times of the meta data, of groups, of deletion records and of custom data of the meta data are
-/// counted too (those of history versions and of entries' custom data are not: see
-/// `history_versions_and_custom_data_of_the_source_keep_their_times`), and what is
-/// clamped is not counted again.
+/// Every time that is compared is believed or not by the same rule: those of the meta data, of
+/// groups, of deletion records and of custom data of the meta data are counted when the source
+/// has them and the destination does not hold the same (those of history versions and of entries'
+/// custom data are not: see `history_versions_and_custom_data_of_the_source_keep_their_times`),
+/// and none is believed or changed.
 #[test]
-fn every_time_that_is_compared_is_clamped() {
+fn every_time_that_is_compared_is_believed_or_counted() {
     let mut source = standard();
     let future = Some(at(YEAR_3000));
     source.groups.get_mut(&gid(G2)).unwrap().times.last_modification = future;
     source.groups.get_mut(&gid(G2)).unwrap().times.location_changed = future;
+    source.groups.get_mut(&gid(G2)).unwrap().notes = Some("theirs".to_string());
+    source.meta.database_name = Some("theirs".to_string());
     source.meta.database_name_changed = future;
     source.meta.settings_changed = future;
     source.meta.recyclebin_changed = future;
@@ -2807,19 +2922,53 @@ fn every_time_that_is_compared_is_clamped() {
             last_modification_time: future,
         },
     );
-    let mut m = standard();
+    let dest = standard();
+    let mut m = dest.clone();
     let log = clocked(100, || m.merge(&source).unwrap());
-    assert_eq!(log.clamped_times, 7);
-    assert!(m
-        .deleted_objects
-        .values()
-        .all(|t| t.is_none_or(|t| t < at(YEAR_3000))));
-    assert_eq!(m.meta.settings_changed, Some(at(100)));
-    // merging the clamped result again clamps nothing
+    assert_eq!(log.implausible_times, 7);
+    // nothing of the source's was believed: the groups, the name and the settings are the
+    // destination's, and no time was rewritten
+    assert_eq!(m.groups[&gid(G2)], dest.groups[&gid(G2)]);
+    assert_eq!(m.meta.database_name, dest.meta.database_name);
+    assert_eq!(m.meta.database_name_changed, dest.meta.database_name_changed);
+    assert_eq!(m.meta.settings_changed, dest.meta.settings_changed);
+    assert_eq!(m.meta.recyclebin_changed, dest.meta.recyclebin_changed);
+    // a record and an item that the destination did not have are taken as they are (nothing is
+    // rewritten)
+    assert_eq!(m.deleted_objects.get(&Uuid::from_u128(0x77)), Some(&future));
+    // the source still has the times the destination does not hold; the record and the item are
+    // held now, so they are not counted again
     let log = clocked(100, || m.clone().merge(&source).unwrap());
-    assert_eq!(log.clamped_times, 7, "the source still has them");
+    assert_eq!(log.implausible_times, 5, "{:?}", log.warnings);
+    // an identical copy has none
     let log = clocked(100, || m.merge(&m.clone()).unwrap());
-    assert_eq!(log.clamped_times, 0);
+    assert_eq!(log.implausible_times, 0);
+}
+
+/// The same rule in both directions for the metadata, the custom icons and the deletion records:
+/// the plausible time wins over the implausible one, whichever side holds which.
+#[test]
+fn a_plausible_time_beats_an_implausible_one_in_both_directions() {
+    let mut real = standard();
+    real.meta.database_name = Some("real".to_string());
+    real.meta.database_name_changed = Some(at(500));
+    let mut far = standard();
+    far.meta.database_name = Some("far".to_string());
+    far.meta.database_name_changed = Some(at(YEAR_3000));
+    for (dest, source) in [(&real, &far), (&far, &real)] {
+        let mut m = dest.clone();
+        clocked(1000, || m.merge(source).unwrap());
+        assert_eq!(m.meta.database_name.as_deref(), Some("real"));
+        assert_eq!(m.meta.database_name_changed, Some(at(500)));
+    }
+    // two implausible times are equal: the destination's stays, whatever the dates
+    let mut also_far = far.clone();
+    also_far.meta.database_name = Some("also far".to_string());
+    also_far.meta.database_name_changed = Some(at(YEAR_3000 + 5));
+    let mut m = far.clone();
+    clocked(1000, || m.merge(&also_far).unwrap());
+    assert_eq!(m.meta.database_name.as_deref(), Some("far"));
+    assert_eq!(m.meta.database_name_changed, Some(at(YEAR_3000)));
 }
 
 // ---- stale back-references ---------------------------------------------------------------------
@@ -2974,8 +3123,8 @@ fn the_digest_ignores_ids_and_what_other_programs_write_for_defaults() {
 
 /// Merging a database with an identical copy of itself changes nothing, though it holds times
 /// that are far in the future in a history version, in the custom data of an entry and of a group,
-/// in a current entry, a group and a record of deletion. Only the times that decide a winner are
-/// taken as now, and only in the source; a second merge with another clock is no change either.
+/// in a current entry, a group and a record of deletion. No time is rewritten; a second merge with
+/// another clock is no change either.
 #[test]
 fn a_merge_with_an_identical_copy_changes_nothing_whatever_times_it_holds() {
     let mut db = standard();
@@ -3016,20 +3165,20 @@ fn a_merge_with_an_identical_copy_changes_nothing_whatever_times_it_holds() {
         assert!(log.events.is_empty(), "events at {}: {:?}", now, log.events);
         assert_eq!(conflicts_in(&log), 0);
     }
-    // the times of a version and of custom data are not counted nor clamped, and a record of
+    // the times of a version and of custom data are not counted, and a record of
     // deletion that the destination has just so is the same record
     let log = clocked(1000, || db.clone().merge(&copy).unwrap());
-    assert_eq!(log.clamped_times, 0);
+    assert_eq!(log.implausible_times, 0);
     let mut without_record = copy.clone();
     without_record.deleted_objects.clear();
     let log = clocked(1000, || db.clone().merge(&without_record).unwrap());
-    assert_eq!(log.clamped_times, 0);
+    assert_eq!(log.implausible_times, 0);
     let mut elsewhere = standard();
     elsewhere
         .deleted_objects
         .insert(Uuid::from_u128(0x78), Some(future));
     let log = clocked(1000, || db.clone().merge(&elsewhere).unwrap());
-    assert_eq!(log.clamped_times, 1);
+    assert_eq!(log.implausible_times, 1);
 
     // with the current entry, a group and the settings in the future as well
     let mut db = before;
@@ -3069,7 +3218,7 @@ fn history_versions_and_custom_data_of_the_source_keep_their_times() {
         let log = clocked(1000, || db.merge(&source).unwrap());
         (db, log)
     };
-    assert_eq!(log.clamped_times, 0);
+    assert_eq!(log.implausible_times, 0);
     assert_eq!(history_times(&m, E1), vec![Some(future)]);
     assert_eq!(
         entry(&m, E1).custom_data["k"].last_modification_time,
@@ -3104,11 +3253,12 @@ fn a_big_attachment_shared_by_all_versions_is_hashed_once() {
 
 // ---- the version both sides started from ---------------------------------------------------------
 
-/// The times decide who wins; what the caller knows of the version both started from decides only
-/// how the loser is treated. A destination that did not change the entry since, and a source that
+/// The destination did not change the entry since the base, and the source's version of it
 /// is newer: the ordinary "the other program edited it" case. No conflict, the event is an update,
-/// and the destination's old version is in the history like any edit would put it, and not
-/// protected: the limit applies to it at once (a limit of 0 leaves nothing; any other keeps it).
+/// and the destination's old version is in the history like any edit would put it. It is
+/// protected from this merge's limits like a conflict's loser (it may be a version that the
+/// winner never saw, see `a_loser_the_winner_never_saw_is_kept_without_a_conflict`), except
+/// with a limit of 0: then nothing is kept.
 #[test]
 fn a_newer_source_updates_an_entry_the_destination_did_not_change_without_a_conflict() {
     for (limit, kept) in [(0, vec![]), (10, vec!["base"])] {
@@ -3135,6 +3285,60 @@ fn a_newer_source_updates_an_entry_the_destination_did_not_change_without_a_conf
     let (m, log) = merged(&base, &source);
     assert_eq!(conflicts_in(&log), 1);
     assert_eq!(history_titles(&m, E1), ["base"]);
+}
+
+/// The loser of an update that is no conflict is a version the winner never saw (a stale device
+/// that edited an older version several times): it is filed and protected from the limits of the
+/// merge, so that it is not lost: the versions of the winner that are not protected make room for
+/// it. No conflict is reported. With a limit of 0 nothing is kept.
+#[test]
+fn a_loser_the_winner_never_saw_is_kept_without_a_conflict() {
+    for limit in [1, 2, 3] {
+        let mut base = standard();
+        base.meta.history_max_items = Some(limit);
+        // the destination saved a password-like change that the file does not have
+        let mut dest = base.clone();
+        edit(&mut dest, E1, "unseen", 15);
+        // the source edited the old version limit + 1 times, later
+        let mut source = base.clone();
+        for k in 0..=limit {
+            edit(&mut source, E1, &format!("stale {k}"), 20 + 2 * k as i64);
+        }
+        let options = MergeOptions::default().unchanged_in_destination(ids(&[E1]));
+        let (m, log) = merged_with(&dest, &source, &options);
+        assert_eq!(title(&m, E1), format!("stale {limit}"));
+        assert!(
+            history_titles(&m, E1).contains(&"unseen".to_string()),
+            "limit {}: {:?}",
+            limit,
+            history_titles(&m, E1)
+        );
+        // (the versions that are not protected make room: the oldest of them goes)
+        assert_eq!(history_titles(&m, E1).len(), limit as usize, "limit {}", limit);
+        assert_eq!(conflicts_in(&log), 0, "limit {}", limit);
+        assert!(matches!(
+            entry_events(&log, E1).as_slice(),
+            [MergeEventType::Updated]
+        ));
+        // (the same source merged again would bring back the version of its own that the limit
+        // took out, and the limit would then take the oldest, as it always does: a vault
+        // merges the file again only when it has changed, and has written this one by then)
+        // the next edit applies the limit
+        let mut edited = m.clone();
+        edit(&mut edited, E1, "next", 90);
+        assert_eq!(history_titles(&edited, E1).len(), limit as usize);
+    }
+    // a limit of 0 keeps nothing
+    let mut base = standard();
+    base.meta.history_max_items = Some(0);
+    let mut dest = base.clone();
+    edit(&mut dest, E1, "unseen", 15);
+    let mut source = base;
+    edit(&mut source, E1, "stale", 20);
+    let options = MergeOptions::default().unchanged_in_destination(ids(&[E1]));
+    let (m, log) = merged_with(&dest, &source, &options);
+    assert_eq!(history_titles(&m, E1), Vec::<String>::new());
+    assert_eq!(conflicts_in(&log), 0);
 }
 
 /// A source that is OLDER than the destination's version cannot make the destination lose it,
@@ -3446,31 +3650,37 @@ fn settings_with_an_unknown_time_on_one_side() {
     assert_eq!(m.meta.history_max_items, Some(7));
 }
 
-/// A group whose time is in the future and whose contents are the destination's: nothing is copied
-/// and nothing is reported, however often the same file is merged (the time was set to now, and
-/// "now" moves). If the contents differ the group is updated once.
+/// A group whose time is far in the future loses to the destination's group, whatever the
+/// contents: it is never copied, and nothing changes however often the same file is merged. The
+/// other way round the real group wins. A newer group that does not differ, without any future
+/// time, only has its time taken over, and nothing is reported.
 #[test]
-fn a_group_with_a_far_future_time_is_updated_once_and_not_by_every_merge() {
+fn a_group_with_a_far_future_time_is_never_taken_in_either_direction() {
     let base = standard();
-    let mut source = base.clone();
+    let mut future = base.clone();
     {
-        let group = source.groups.get_mut(&gid(G2)).unwrap();
+        let group = future.groups.get_mut(&gid(G2)).unwrap();
         group.notes = Some("theirs".to_string());
         group.times.last_modification = Some(at(YEAR_3000));
     }
     let mut m = base.clone();
-    let log = clocked(1000, || m.merge(&source).unwrap());
-    assert!(log
-        .events
-        .iter()
-        .any(|e| matches!(e.target, MergeEventTarget::Group(g) if g == gid(G2))));
-    assert_eq!(m.groups[&gid(G2)].notes.as_deref(), Some("theirs"));
-    for now in [1001, 1002, 5000] {
+    let log = clocked(1000, || m.merge(&future).unwrap());
+    assert!(log.events.is_empty(), "{:?}", log.events);
+    assert!(m == base);
+    for now in [1001, 5000] {
         let before = m.clone();
-        let log = clocked(now, || m.merge(&source).unwrap());
+        let log = clocked(now, || m.merge(&future).unwrap());
         assert!(log.events.is_empty(), "at {}: {:?}", now, log.events);
         assert!(m == before, "the group was changed at {}", now);
     }
+    // the real group wins over the one dated far in the future, and keeps its own times
+    let mut m = future.clone();
+    clocked(1000, || m.merge(&base).unwrap());
+    assert_eq!(m.groups[&gid(G2)].notes, base.groups[&gid(G2)].notes);
+    assert_eq!(
+        m.groups[&gid(G2)].times.last_modification,
+        base.groups[&gid(G2)].times.last_modification
+    );
     // the same for a newer group that does not differ, without any future time: the time is
     // raised and nothing is reported
     let mut source = base.clone();
@@ -3481,9 +3691,9 @@ fn a_group_with_a_far_future_time_is_updated_once_and_not_by_every_merge() {
     assert_eq!(m.groups[&gid(G2)].times.last_modification, Some(at(500)));
 }
 
-/// A time in the future that the destination holds just so, for the same thing, is not counted and
-/// not clamped: a merge of an identical copy, or of a file another program saved without touching
-/// it, is empty and changes nothing, whatever the dates are.
+/// A time in the future that the destination holds just so, for the same thing, is not counted: a
+/// merge of an identical copy, or of a file another program saved without touching it, is empty and
+/// changes nothing, whatever the dates are.
 #[test]
 fn future_times_the_destination_holds_identically_are_not_counted() {
     let mut base = standard();
@@ -3502,7 +3712,7 @@ fn future_times_the_destination_holds_identically_are_not_counted() {
     );
     let mut m = base.clone();
     let log = clocked(1000, || m.merge(&base.clone()).unwrap());
-    assert_eq!(log.clamped_times, 0);
+    assert_eq!(log.implausible_times, 0);
     assert!(log.warnings.is_empty(), "{:?}", log.warnings);
     assert!(log.events.is_empty());
     assert!(m == base);
@@ -3510,5 +3720,5 @@ fn future_times_the_destination_holds_identically_are_not_counted() {
     let mut source = base.clone();
     source.entries.get_mut(&eid(E1)).unwrap().times.last_modification = Some(at(YEAR_3000 + 1));
     let log = clocked(1000, || m.merge(&source).unwrap());
-    assert_eq!(log.clamped_times, 1);
+    assert_eq!(log.implausible_times, 1);
 }

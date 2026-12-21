@@ -122,9 +122,10 @@ pub struct MergeLog {
     /// non-empty list as a failure** and drop the destination. The merge brings back the groups
     /// that surviving objects need, so this is not expected.
     pub unplaced: Vec<MergeEventTarget>,
-    /// How many times of the source were later than 24 hours from now, and were taken as now (see
-    /// [`Database::merge`]).
-    pub clamped_times: usize,
+    /// How many times of the source were later than 24 hours from now (implausible) and are not
+    /// the destination's own: such a time is not trusted in any comparison and never rewritten
+    /// (see [`Database::merge`]).
+    pub implausible_times: usize,
 }
 
 /// What a merge is asked to do beyond the rules that apply always.
@@ -150,9 +151,9 @@ pub struct MergeOptions {
     /// the source's version is strictly newer and differs, and the destination did not change the
     /// entry since the ancestor. That is the ordinary case of another program having edited the
     /// entry: it is no conflict, the event is an update, the destination's old version is put in
-    /// the history like an ordinary edit puts it (unless the winner's history holds it), and it
-    /// is not protected from the history limits (with a limit of 0 versions it is not kept). In
-    /// every other case the options change nothing.
+    /// the history like an ordinary edit puts it (unless the winner's history holds it), and,
+    /// when the winner's history does not hold it, it is protected from this merge's history
+    /// limits like a conflict's loser (with a limit of 0 versions it is not kept). In every other case the options change nothing.
     ///
     /// Deletions ignore the options: they are decided by the times alone.
     pub unchanged_in_destination: HashSet<EntryId>,
@@ -209,14 +210,16 @@ struct Touched {
     created: HashSet<EntryId>,
     /// The digests of the data of attachments, made once.
     digests: Digests,
-    /// The entries and groups of the source whose modification time was in the future and was set
-    /// to now: that time is not the source's, so a merge does not take it over when the contents
-    /// are the same (or the destination would be "updated" by every merge).
-    clamped_entries: HashSet<EntryId>,
-    clamped_groups: HashSet<GroupId>,
+    /// What the merge believes of times.
+    horizon: Option<Horizon>,
 }
 
 impl Touched {
+    fn horizon(&self) -> Horizon {
+        // (always set by `merge_with`)
+        self.horizon.unwrap_or(Horizon(NaiveDateTime::MAX))
+    }
+
     fn push(&mut self, id: EntryId) {
         self.ids.push(id);
     }
@@ -254,9 +257,13 @@ impl Database {
     ///   side did not change the entry since, that is the ordinary case of another program
     ///   having edited it: no conflict is reported, the event is an update, the loser's version
     ///   is put in the history like an ordinary edit puts it (unless the winner's history holds
-    ///   it) and is **not** protected from the limits, so with a history limit of 0 it is not
-    ///   kept. In every other case the rules above apply, as they do without the options: a
-    ///   conflict, with a protected loser. In particular a file that is **older** than what the
+    ///   it) **and, when the winner's history does not hold it, is protected from this merge's
+    ///   limits exactly like a conflict's loser**: it may be a version that the winner never saw (a stale device that edited an older version
+    ///   several times), and a version that nobody has seen must not be trimmed on the spot. The
+    ///   one exception is a history limit of 0 versions: then it is not kept. In every other
+    ///   case the rules above apply, as they do without the options: a conflict, with a
+    ///   protected loser. So the two differ only in whether a conflict is reported and in the
+    ///   limit of 0. In particular a file that is **older** than what the
     ///   destination holds (a stale device, a restored backup, a sync conflict resolved the wrong
     ///   way round) cannot roll an entry back, whatever is known of the base: the newer version
     ///   stays, and the older one is only filed (as a conflict) if the history does not hold it
@@ -283,8 +290,8 @@ impl Database {
     ///   new from the source, in the source's order.
     /// * **Groups** take name, notes, icon, tags and settings from the side with the newer last
     ///   modification time (the destination's when equal). A newer group that does not differ in
-    ///   any of these copies nothing and reports nothing; only its time is raised (to now, for a
-    ///   time in the future), so that merging the same file again is no change.
+    ///   any of these copies nothing and reports nothing; only its time is raised, so that merging
+    ///   the same file again is no change.
     /// * **Metadata** values with their own "changed" time (name, description, default user
     ///   name, recycle bin, entry templates group) are taken from the source when that is newer;
     ///   custom data items are merged by key, by their own modification time where they have
@@ -299,17 +306,21 @@ impl Database {
     ///   wants the source's configuration copies `config` itself. Which group was last selected
     ///   and the like are cleared if the group is gone. Custom icons are united; one that an
     ///   entry, a version or a group uses is not deleted.
-    /// * **Times in the future.** A time of the source that is later than 24 hours from now (the
-    ///   modification and location times of the current entries and groups, deletion records, the
-    ///   times of the metadata and of its custom data, of custom icons) is taken as now, written
-    ///   clamped, counted in [`MergeLog::clamped_times`] and warned about: a file cannot win
-    ///   every comparison for ever by a date in the year 3000. A time that the destination holds
-    ///   identically for the same object (the entry, group, deletion record, icon or setting) is
-    ///   neither counted nor clamped, so merging an identical copy, or a file re-saved without a
-    ///   change, gives an empty log whatever the dates are. A version that took a clamped time
-    ///   does not win by it alone: if nothing differs, nothing is copied. The times of history
-    ///   versions and of the custom data of entries and groups are never changed: they are what
-    ///   makes a version the same version. The destination's own times are not touched.
+    /// * **Implausible times.** A time that is later than 24 hours from now is not believed,
+    ///   **on either side**, and **no time is ever rewritten by a merge**. In every comparison
+    ///   (the modification and location times of entries and groups, the times of the metadata
+    ///   and of its custom data, of custom icons) an implausible time counts as older than every
+    ///   plausible time, like an unknown one, and two implausible times are equal (the
+    ///   destination's version stays, with the same-time warning if the contents differ). So a
+    ///   plausible edit beats a far-future version in both directions, and the far-future
+    ///   version is the loser, filed and protected like any loser; the merged entry or group has
+    ///   the winner's own times. A deletion is never believed against an object, or an object
+    ///   against a deletion, when either time is implausible: the object stays (and the record is
+    ///   not kept for it). The number of implausible times of the source that took part and are
+    ///   not held identically by the destination is in [`MergeLog::implausible_times`], with a
+    ///   warning; merging an identical copy, or a file re-saved without a change, gives an empty
+    ///   log whatever the dates are. The times of history versions and of the custom data of
+    ///   entries and groups are not compared: they are what makes a version the same version.
     /// * **Attachments** are matched by their content: every version of every entry keeps exactly
     ///   the data it had, with its protection flag, and the pool of the result holds no item that
     ///   nothing refers to.
@@ -355,20 +366,10 @@ impl Database {
         }
         let mut log = MergeLog::default();
 
-        // a time of the source that lies in the future (a clock that is wrong, or a file made to
-        // win every comparison) is taken as now
-        let now = Times::now();
-        let clamped_source;
-        let (mut clamped_entries, mut clamped_groups) = (HashSet::new(), HashSet::new());
-        let other = match clamp_future_times(self, other, now, &mut log) {
-            Some(clamped) => {
-                clamped_source = clamped.db;
-                clamped_entries = clamped.entries;
-                clamped_groups = clamped.groups;
-                &clamped_source
-            }
-            None => other,
-        };
+        // a time that lies in the future, on either side (a clock that is wrong, or a file made to
+        // win every comparison), is not believed in any comparison; nothing is rewritten
+        let horizon = Horizon::new(Times::now());
+        count_implausible_times(self, other, horizon, &mut log);
 
         // Who refers to which attachment and icon must be true before anything is removed: a
         // back-reference that is missing would let a deletion take data that a history version
@@ -376,13 +377,12 @@ impl Database {
         self.rebuild_attachment_refs();
 
         let mut touched = Touched {
-            clamped_entries,
-            clamped_groups,
+            horizon: Some(horizon),
             ..Touched::default()
         };
-        merge_icons(self, other, &mut log)?;
+        merge_icons(self, other, horizon, &mut log)?;
         merge_tree(self, other, options, &mut log, &mut touched);
-        merge_meta(self, other, options, &mut log);
+        merge_meta(self, other, horizon, options, &mut log);
         merge_deleted_objects(self, other, &mut log);
 
         // the pool, the custom icons and the references to them were copied around: bring the
@@ -470,179 +470,135 @@ impl Database {
 
 // ---- times in the future -----------------------------------------------------------------------
 
-/// A time that is later than this long from now is not believed.
+/// A time that is later than this long from now is not believed (it is *implausible*).
 const FUTURE_LIMIT_HOURS: i64 = 24;
 
-/// What `visit_times` calls for each time: the time, the destination's time for the same object, and what it belongs to.
-type TimeVisitor<'a> = dyn FnMut(&mut Option<NaiveDateTime>, Option<NaiveDateTime>, Subject) + 'a;
+/// What a merge believes: a time later than the horizon (24 hours from now) is implausible, on
+/// either side. **Times are never rewritten by a merge**; an implausible time only compares
+/// differently: as older than every plausible time, like an unknown time, and equal to every
+/// other implausible or unknown one. A plausible edit therefore beats a far-future one in both
+/// directions, and a deletion is never believed against an object, or an object against a
+/// deletion, when one of the two times is implausible.
+#[derive(Clone, Copy, Debug)]
+struct Horizon(NaiveDateTime);
 
-/// The times of the source that [clamp_future_times] looks at and may set: each with the time that
-/// the destination has for the same thing (`None` if it has none), because a time that the
-/// destination holds just so is the same time, not one to doubt. They are the modification and
-/// location change times of the current entries and groups, the times of the records of deleted
-/// objects, of the metadata, of custom icons and of the custom data items of the metadata. **Not
-/// the times of history versions and of the custom data items of entries and groups**: they are
-/// part of what makes two versions the same version, and a merge of a database with an identical
-/// copy of itself must not change them. (The expiry, creation and access times are never
-/// compared, and an expiry in the future is what it is for.)
-fn visit_times(db: &mut Database, dest: &Database, f: &mut TimeVisitor<'_>) {
-    for (id, entry) in db.entries.iter_mut() {
+impl Horizon {
+    fn new(now: NaiveDateTime) -> Self {
+        Horizon(now + chrono::Duration::hours(FUTURE_LIMIT_HOURS))
+    }
+
+    fn is_implausible(self, time: Option<NaiveDateTime>) -> bool {
+        time.is_some_and(|time| time > self.0)
+    }
+
+    /// The time as it counts in a comparison: an implausible one is as unknown.
+    fn trust(self, time: Option<NaiveDateTime>) -> Option<NaiveDateTime> {
+        time.filter(|time| *time <= self.0)
+    }
+
+    /// Whether `a` is a believed time that is later than `b` (an unknown or implausible `b` is
+    /// older than any believed time, and two such times are equal).
+    fn newer(self, a: Option<NaiveDateTime>, b: Option<NaiveDateTime>) -> bool {
+        self.trust(a) > self.trust(b)
+    }
+
+    /// The later of our time and theirs, ours when they count as equal: what a merge keeps as
+    /// the time of an object that has the one from each side. An implausible time is not taken
+    /// over a believed one.
+    fn later(self, ours: Option<NaiveDateTime>, theirs: Option<NaiveDateTime>) -> Option<NaiveDateTime> {
+        if self.newer(theirs, ours) {
+            theirs
+        } else {
+            ours
+        }
+    }
+
+    /// A modification time as the entries and groups compare it: an unknown or implausible one
+    /// is the epoch.
+    fn modified(self, time: Option<NaiveDateTime>) -> NaiveDateTime {
+        self.trust(time).unwrap_or_else(Times::epoch)
+    }
+}
+
+/// Calls `f` with each time of `db` that a merge compares, and the time that `dest` has for the
+/// same thing (`None` if it has none): the modification and location change times of the current
+/// entries and groups, the times of the records of deleted objects, of the metadata, of custom
+/// icons and of the custom data items of the metadata. **Not the times of history versions and of
+/// the custom data items of entries and groups**: they are part of what makes two versions the
+/// same version.
+fn visit_times(
+    db: &Database,
+    dest: &Database,
+    f: &mut dyn FnMut(Option<NaiveDateTime>, Option<NaiveDateTime>),
+) {
+    for (id, entry) in &db.entries {
         let there = dest.entries.get(id).map(|e| &e.times);
         f(
-            &mut entry.times.last_modification,
+            entry.times.last_modification,
             there.and_then(|t| t.last_modification),
-            Subject::Entry(*id),
         );
         f(
-            &mut entry.times.location_changed,
+            entry.times.location_changed,
             there.and_then(|t| t.location_changed),
-            Subject::Other,
         );
     }
-    for (id, group) in db.groups.iter_mut() {
+    for (id, group) in &db.groups {
         let there = dest.groups.get(id).map(|g| &g.times);
         f(
-            &mut group.times.last_modification,
+            group.times.last_modification,
             there.and_then(|t| t.last_modification),
-            Subject::Group(*id),
         );
         f(
-            &mut group.times.location_changed,
+            group.times.location_changed,
             there.and_then(|t| t.location_changed),
-            Subject::Other,
         );
     }
-    for (uuid, time) in db.deleted_objects.iter_mut() {
-        f(
-            time,
-            dest.deleted_objects.get(uuid).copied().flatten(),
-            Subject::Other,
-        );
+    for (uuid, time) in &db.deleted_objects {
+        f(*time, dest.deleted_objects.get(uuid).copied().flatten());
     }
-    for (id, icon) in db.custom_icons.iter_mut() {
+    for (id, icon) in &db.custom_icons {
         let there = dest.custom_icons.get(id).and_then(|i| i.last_modification_time);
-        f(&mut icon.last_modification_time, there, Subject::Other);
+        f(icon.last_modification_time, there);
     }
-    let there = &dest.meta;
-    let meta = &mut db.meta;
+    let (meta, there) = (&db.meta, &dest.meta);
     for (time, there) in [
-        (&mut meta.database_name_changed, there.database_name_changed),
+        (meta.database_name_changed, there.database_name_changed),
         (
-            &mut meta.database_description_changed,
+            meta.database_description_changed,
             there.database_description_changed,
         ),
-        (&mut meta.default_username_changed, there.default_username_changed),
-        (&mut meta.master_key_changed, there.master_key_changed),
-        (&mut meta.recyclebin_changed, there.recyclebin_changed),
+        (meta.default_username_changed, there.default_username_changed),
+        (meta.recyclebin_changed, there.recyclebin_changed),
         (
-            &mut meta.entry_templates_group_changed,
+            meta.entry_templates_group_changed,
             there.entry_templates_group_changed,
         ),
-        (&mut meta.settings_changed, there.settings_changed),
+        (meta.settings_changed, there.settings_changed),
     ] {
-        f(time, there, Subject::Other);
+        f(time, there);
     }
-    for (key, item) in meta.custom_data.iter_mut() {
+    for (key, item) in &meta.custom_data {
         let there = there.custom_data.get(key).and_then(|i| i.last_modification_time);
-        f(&mut item.last_modification_time, there, Subject::Other);
+        f(item.last_modification_time, there);
     }
 }
 
-/// Whether any of the times that [visit_times] visits is later than `limit` (without a copy).
-fn any_time_after(db: &Database, limit: NaiveDateTime) -> bool {
-    let late = |time: Option<NaiveDateTime>| time.is_some_and(|time| time > limit);
-    let meta = &db.meta;
-    db.entries
-        .values()
-        .any(|e| late(e.times.last_modification) || late(e.times.location_changed))
-        || db
-            .groups
-            .values()
-            .any(|g| late(g.times.last_modification) || late(g.times.location_changed))
-        || db.deleted_objects.values().any(|t| late(*t))
-        || db.custom_icons.values().any(|i| late(i.last_modification_time))
-        || [
-            &meta.database_name_changed,
-            &meta.database_description_changed,
-            &meta.default_username_changed,
-            &meta.master_key_changed,
-            &meta.recyclebin_changed,
-            &meta.entry_templates_group_changed,
-            &meta.settings_changed,
-        ]
-        .iter()
-        .any(|t| late(**t))
-        || meta.custom_data.values().any(|i| late(i.last_modification_time))
-}
-
-/// What a time belongs to, for the objects whose clamping the merge needs to know.
-#[derive(Clone, Copy)]
-enum Subject {
-    Entry(EntryId),
-    Group(GroupId),
-    Other,
-}
-
-/// What [clamp_future_times] changed.
-struct Clamped {
-    /// The source with the times set.
-    db: Database,
-    /// The entries and groups whose modification time was set: their time is not the source's, so
-    /// a merge does not take it over when nothing else differs.
-    entries: HashSet<EntryId>,
-    groups: HashSet<GroupId>,
-}
-
-/// A copy of `source` in which every time later than `now` and 24 hours is `now`, or `None` if
-/// there is none. A source whose clock is wrong, or that was made to win every comparison, would
-/// otherwise beat every edit made after it (a deletion dated in the year 3000 deletes whatever is
-/// edited later). The count of such times and a warning are put in the log. A time that the
-/// destination has just so for the same thing is not counted and not set (merging a file with
-/// itself changes nothing, however far in the future its times are).
-fn clamp_future_times(
-    dest: &Database,
-    source: &Database,
-    now: NaiveDateTime,
-    log: &mut MergeLog,
-) -> Option<Clamped> {
-    let limit = now + chrono::Duration::hours(FUTURE_LIMIT_HOURS);
-    let late = |time: Option<NaiveDateTime>, there: Option<NaiveDateTime>| {
-        time.is_some_and(|time| time > limit) && time != there
-    };
-    // The usual case has nothing in the future at all: look without a copy of the database.
-    if !any_time_after(source, limit) {
-        return None;
-    }
-    let mut clamped = source.clone();
+/// How many implausible times the source has that the destination does not hold just so (merging
+/// a file with itself, or with an identical copy, reports none however far in the future its
+/// times are), with a warning in the log if there are any.
+fn count_implausible_times(dest: &Database, source: &Database, horizon: Horizon, log: &mut MergeLog) {
     let mut count = 0;
-    let (mut entries, mut groups) = (HashSet::new(), HashSet::new());
-    visit_times(&mut clamped, dest, &mut |time, there, subject| {
-        if late(*time, there) {
-            *time = Some(now);
+    visit_times(source, dest, &mut |time, there| {
+        if horizon.is_implausible(time) && time != there {
             count += 1;
-            match subject {
-                Subject::Entry(id) => {
-                    entries.insert(id);
-                }
-                Subject::Group(id) => {
-                    groups.insert(id);
-                }
-                Subject::Other => {}
-            }
         }
     });
-    if count == 0 {
-        return None;
+    if count > 0 {
+        log.implausible_times = count;
+        log.warnings.push(format!(
+            "{count} time(s) of the source are more than {FUTURE_LIMIT_HOURS} hours in the future and were not trusted."
+        ));
     }
-    log.clamped_times = count;
-    log.warnings.push(format!(
-        "{count} time(s) of the source are more than {FUTURE_LIMIT_HOURS} hours in the future and were taken as {now}."
-    ));
-    Some(Clamped {
-        db: clamped,
-        entries,
-        groups,
-    })
 }
 
 // ---- helpers ---------------------------------------------------------------------------------
@@ -655,8 +611,13 @@ fn last_touch(times: &Times) -> Option<NaiveDateTime> {
 /// Whether a record of deletion at `deleted` beats an object last touched at `touched`: it does
 /// unless the object was touched after the deletion. A deletion with an unknown time loses to an
 /// object with a known time (the deletion is probably older); an object with an unknown time
-/// loses to a deletion with a known time, and when neither is known the object goes.
-fn deletion_wins(deleted: Option<NaiveDateTime>, touched: Option<NaiveDateTime>) -> bool {
+/// loses to a deletion with a known time, and when neither is known the object goes. **When
+/// either time is implausible the object stays**: a deletion is never believed on the strength
+/// of, or against, a time that is not believed.
+fn deletion_wins(horizon: Horizon, deleted: Option<NaiveDateTime>, touched: Option<NaiveDateTime>) -> bool {
+    if horizon.is_implausible(deleted) || horizon.is_implausible(touched) {
+        return false;
+    }
     match (deleted, touched) {
         (Some(deleted), Some(touched)) => deleted >= touched,
         (Some(_), None) => true,
@@ -667,13 +628,14 @@ fn deletion_wins(deleted: Option<NaiveDateTime>, touched: Option<NaiveDateTime>)
 
 /// Whether `records` say that `uuid` was deleted, at a time that wins over `touched`.
 fn is_deleted_by(
+    horizon: Horizon,
     records: &HashMap<Uuid, Option<NaiveDateTime>>,
     uuid: Uuid,
     touched: Option<NaiveDateTime>,
 ) -> bool {
     records
         .get(&uuid)
-        .is_some_and(|deleted| deletion_wins(*deleted, touched))
+        .is_some_and(|deleted| deletion_wins(horizon, *deleted, touched))
 }
 
 /// The groups of a database, parents before their children, in the order of the tree.
@@ -741,6 +703,7 @@ fn merge_tree(
 ) {
     let source_groups = groups_in_order(source);
     let source_entries = entries_in_order(source);
+    let horizon = touched.horizon();
 
     // entries that only the destination has, and the source deleted
     for id in entries_in_order(dest) {
@@ -753,8 +716,8 @@ fn merge_tree(
         let Some(entry) = dest.entries.get(&id) else {
             continue;
         };
-        if !deletion_wins(deleted, last_touch(&entry.times)) {
-            // touched after it was deleted: it stays
+        if !deletion_wins(horizon, deleted, last_touch(&entry.times)) {
+            // touched after it was deleted, or a time is not believed: it stays
             continue;
         }
         if let Some(entry) = dest.entry_mut(id) {
@@ -773,10 +736,14 @@ fn merge_tree(
         .copied()
         .filter(|id| !dest.entries.contains_key(id))
         .filter(|id| {
-            source
-                .entries
-                .get(id)
-                .is_some_and(|entry| !is_deleted_by(&dest.deleted_objects, id.uuid(), last_touch(&entry.times)))
+            source.entries.get(id).is_some_and(|entry| {
+                !is_deleted_by(
+                    horizon,
+                    &dest.deleted_objects,
+                    id.uuid(),
+                    last_touch(&entry.times),
+                )
+            })
         })
         .collect();
     let mut add_groups: HashSet<GroupId> = source_groups
@@ -784,10 +751,14 @@ fn merge_tree(
         .copied()
         .filter(|id| !dest.groups.contains_key(id))
         .filter(|id| {
-            source
-                .groups
-                .get(id)
-                .is_some_and(|group| !is_deleted_by(&dest.deleted_objects, id.uuid(), last_touch(&group.times)))
+            source.groups.get(id).is_some_and(|group| {
+                !is_deleted_by(
+                    horizon,
+                    &dest.deleted_objects,
+                    id.uuid(),
+                    last_touch(&group.times),
+                )
+            })
         })
         .collect();
     // a group that something that stays is in comes back too, with the groups above it, however
@@ -803,7 +774,7 @@ fn merge_tree(
         if let (Some(theirs), Some(ours)) = (source.entries.get(id), dest.entries.get(id)) {
             if theirs.parent != ours.parent
                 && !dest.groups.contains_key(&theirs.parent)
-                && theirs.times.location_changed > ours.times.location_changed
+                && horizon.newer(theirs.times.location_changed, ours.times.location_changed)
             {
                 needed_places.push(theirs.parent);
             }
@@ -814,7 +785,7 @@ fn merge_tree(
             if let Some(parent) = theirs.parent {
                 if theirs.parent != ours.parent
                     && !dest.groups.contains_key(&parent)
-                    && theirs.times.location_changed > ours.times.location_changed
+                    && horizon.newer(theirs.times.location_changed, ours.times.location_changed)
                 {
                     needed_places.push(parent);
                 }
@@ -881,7 +852,7 @@ fn merge_tree(
     }
 
     // the groups on both sides
-    merge_groups(dest, source, &source_groups, &touched.clamped_groups, log);
+    merge_groups(dest, source, &source_groups, horizon, log);
 
     // The deletion of a group is decided on the tree that is left, the same way from both sides:
     // a group that one side deleted goes if it is empty now, the ones furthest down first, so
@@ -907,7 +878,7 @@ fn merge_tree(
         if group.parent.is_none()
             || !group.entries.is_empty()
             || !group.groups.is_empty()
-            || !deletion_wins(deleted, last_touch(&group.times))
+            || !deletion_wins(horizon, deleted, last_touch(&group.times))
         {
             continue;
         }
@@ -971,7 +942,7 @@ fn merge_groups(
     dest: &mut Database,
     source: &Database,
     source_groups: &[GroupId],
-    clamped: &HashSet<GroupId>,
+    horizon: Horizon,
     log: &mut MergeLog,
 ) {
     // where the groups go: a group has the parent that the side with the newer location change
@@ -997,7 +968,7 @@ fn merge_groups(
         if here_parent == there_parent {
             continue;
         }
-        let there_wins = there.times.location_changed > here.times.location_changed;
+        let there_wins = horizon.newer(there.times.location_changed, here.times.location_changed);
         let there_exists = dest.groups.contains_key(&there_parent);
         if there_wins && !there_exists {
             log.warnings.push(format!(
@@ -1017,7 +988,9 @@ fn merge_groups(
             id,
             choices,
             taken: 0,
-            moved_at: here.times.location_changed.max(there.times.location_changed),
+            moved_at: horizon
+                .trust(here.times.location_changed)
+                .max(horizon.trust(there.times.location_changed)),
         });
     }
 
@@ -1095,30 +1068,32 @@ fn merge_groups(
         let (Some(there), Some(here)) = (source.groups.get(&id), dest.groups.get_mut(&id)) else {
             continue;
         };
-        here.times.location_changed = here.times.location_changed.max(there.times.location_changed);
+        here.times.location_changed = horizon.later(here.times.location_changed, there.times.location_changed);
 
-        let here_modified = here.times.last_modification.unwrap_or_else(|| {
-            log.warnings.push(format!(
-                "Destination group {} did not have a last modification timestamp",
-                id
-            ));
-            Times::epoch()
-        });
-        let there_modified = there.times.last_modification.unwrap_or_else(|| {
+        if there.times.last_modification.is_none() {
             log.warnings.push(format!(
                 "Source group {} did not have a last modification timestamp",
                 id
             ));
-            Times::epoch()
-        });
+        }
+        if here.times.last_modification.is_none() {
+            log.warnings.push(format!(
+                "Destination group {} did not have a last modification timestamp",
+                id
+            ));
+        }
+        // (an implausible time is as unknown: the epoch, older than every believed one)
+        let here_modified = horizon.modified(here.times.last_modification);
+        let there_modified = horizon.modified(there.times.last_modification);
 
         match here_modified.cmp(&there_modified) {
             Ordering::Greater => {}
             Ordering::Equal => {
                 if have_groups_diverged(here, there) {
                     // Both sides changed the group within the same second (timestamps have no
-                    // finer resolution), or one side changed it without updating the timestamp.
-                    // There is no telling which change is newer: keep the destination's.
+                    // finer resolution), or one side changed it without updating the timestamp,
+                    // or neither time is believed. There is no telling which change is newer:
+                    // keep the destination's.
                     log.warnings.push(format!(
                         "Group {} was changed on both sides at the same time {}; kept the destination's version.",
                         id, here_modified,
@@ -1127,11 +1102,8 @@ fn merge_groups(
             }
             Ordering::Less if !have_groups_diverged(here, there) && has_the_same_expiry(here, there) => {
                 // newer by time and the same in everything else: nothing to copy and nothing
-                // happened; the time is raised unless it is one that was set to now (a merge of
-                // the same file would raise it again every time)
-                if !clamped.contains(&id) {
-                    here.times.last_modification = there.times.last_modification;
-                }
+                // happened; only the time is raised (a merge of the same file changes nothing)
+                here.times.last_modification = there.times.last_modification;
             }
             Ordering::Less => {
                 copy_group_settings(here, there);
@@ -1268,7 +1240,8 @@ fn merge_entry(
     // where it is: the newer move decides
     let here_parent = here.parent;
     let here_moved = here.times.location_changed;
-    if here_parent != source.parent && source.times.location_changed > here_moved {
+    let horizon = touched.horizon();
+    if here_parent != source.parent && horizon.newer(source.times.location_changed, here_moved) {
         let moved = dest
             .entry_mut(id)
             .is_some_and(|mut entry| entry.move_to(source.parent).is_ok());
@@ -1286,27 +1259,29 @@ fn merge_entry(
         }
     }
     if let Some(entry) = dest.entries.get_mut(&id) {
-        entry.times.location_changed = entry.times.location_changed.max(source.times.location_changed);
+        entry.times.location_changed =
+            horizon.later(entry.times.location_changed, source.times.location_changed);
     }
 
     // what it is
     let Some(here) = dest.entries.get(&id) else {
         return;
     };
-    let here_modified = here.times.last_modification.unwrap_or_else(|| {
+    if here.times.last_modification.is_none() {
         log.warnings.push(format!(
             "Destination entry {} did not have a last modification timestamp",
             id
         ));
-        Times::epoch()
-    });
-    let there_modified = source.times.last_modification.unwrap_or_else(|| {
+    }
+    if source.times.last_modification.is_none() {
         log.warnings.push(format!(
             "Source entry {} did not have a last modification timestamp",
             id
         ));
-        Times::epoch()
-    });
+    }
+    // (an implausible time is as unknown: the epoch, older than every believed one)
+    let here_modified = horizon.modified(here.times.last_modification);
+    let there_modified = horizon.modified(source.times.last_modification);
     let here_history = here.history.clone().unwrap_or_default();
     let there_history = source.history.clone().unwrap_or_default();
     let differ = touched.digests.states_differ(dest, &before, &source);
@@ -1314,8 +1289,7 @@ fn merge_entry(
     // only decides how the loser is treated: if the loser's side has not changed the entry since,
     // and the winner is strictly newer, the loser is just the version that the winner was
     // edited from (or one that was edited since), and no conflict.
-    // (a time that was set to now is no reason to take the source's version when nothing differs)
-    let source_wins = there_modified > here_modified && (differ || !touched.clamped_entries.contains(&id));
+    let source_wins = there_modified > here_modified;
     let loser_unchanged = if source_wins {
         options.unchanged_in_destination.contains(&id)
     } else {
@@ -1358,7 +1332,13 @@ fn merge_entry(
     });
     let in_history = held_as.is_some();
     let loser_differs = differ && !in_history;
-    if differ && !plain_update {
+    // The loser is protected from the limits of this merge, a conflict or not (the ordinary reload
+    // of a file that another program edited is no conflict, but its loser may be a version that
+    // the winner never saw). Not with a history limit of 0 versions (there is no room for any
+    // version and the ordinary reload leaves nothing over the limit), and not when the winner's
+    // history holds the loser already (nothing is unseen: the limits treat it like any version).
+    let limit_zero = dest.meta.history_max_items == Some(0);
+    if differ && !(plain_update && (limit_zero || in_history)) {
         // the limits of the history do not take away the version that lost, nor the one of the
         // winner's history that stands for it
         let protected = touched.protected.entry(id).or_default();
@@ -1660,7 +1640,12 @@ fn icon_is_used(db: &Database, id: CustomIconId) -> bool {
 
 /// Merge custom icons: add the ones the destination does not have, remove the ones the source
 /// deleted and update the older ones
-fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) -> Result<(), MergeError> {
+fn merge_icons(
+    dest_db: &mut Database,
+    source_db: &Database,
+    horizon: Horizon,
+    log: &mut MergeLog,
+) -> Result<(), MergeError> {
     let dest_icons = dest_db.custom_icons.keys().cloned().collect::<HashSet<_>>();
     let source_icons = source_db.custom_icons.keys().cloned().collect::<HashSet<_>>();
 
@@ -1679,7 +1664,11 @@ fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog)
             {
                 // if the icon was deleted after its last modification time in source,
                 // do not re-add it
-                if *deletion_time >= source_last_modification {
+                // (an implausible time of either: the icon is not left out)
+                if !horizon.is_implausible(Some(*deletion_time))
+                    && !horizon.is_implausible(Some(source_last_modification))
+                    && *deletion_time >= source_last_modification
+                {
                     continue;
                 }
             } else if deletion_time.is_some() && source_last_modification.is_none() {
@@ -1716,7 +1705,10 @@ fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog)
             if let (Some(deletion_time), Some(dest_last_modification)) = (deletion_time, dest_last_modification)
             {
                 // if the icon was deleted and then later modified in dest, do not delete it
-                if *deletion_time < dest_last_modification {
+                if horizon.is_implausible(Some(*deletion_time))
+                    || horizon.is_implausible(Some(dest_last_modification))
+                    || *deletion_time < dest_last_modification
+                {
                     continue;
                 }
             }
@@ -1738,21 +1730,21 @@ fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog)
         #[allow(clippy::unwrap_used)] // id is guaranteed to exist in both dest and source
         let source_icon = source_db.custom_icons.get(&id).unwrap();
 
-        let dest_last_modification = dest_icon.last_modification_time.unwrap_or_else(|| {
+        if dest_icon.last_modification_time.is_none() {
             log.warnings.push(format!(
                 "Destination custom icon {} did not have a last modification timestamp",
                 id
             ));
-            Times::epoch()
-        });
-
-        let source_last_modification = source_icon.last_modification_time.unwrap_or_else(|| {
+        }
+        if source_icon.last_modification_time.is_none() {
             log.warnings.push(format!(
                 "Source custom icon {} did not have a last modification timestamp",
                 id
             ));
-            Times::epoch()
-        });
+        }
+        // (an implausible time is as unknown: the epoch)
+        let dest_last_modification = horizon.modified(dest_icon.last_modification_time);
+        let source_last_modification = horizon.modified(source_icon.last_modification_time);
 
         if dest_last_modification == source_last_modification {
             if icon_without_refs(dest_icon) != icon_without_refs(source_icon) {
@@ -1786,7 +1778,13 @@ fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog)
 /// Every value that has its own change timestamp is taken from `source` when that timestamp is
 /// newer. The color only has the settings timestamp. Custom data items are merged one by one, by
 /// their own modification times where available. Custom icons are handled by `merge_icons`.
-fn merge_meta(dest_db: &mut Database, source_db: &Database, options: &MergeOptions, log: &mut MergeLog) {
+fn merge_meta(
+    dest_db: &mut Database,
+    source_db: &Database,
+    horizon: Horizon,
+    options: &MergeOptions,
+    log: &mut MergeLog,
+) {
     let source = &source_db.meta;
     let mut updated = Vec::new();
 
@@ -1796,8 +1794,9 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, options: &MergeOptio
     // times are equal (two unknown ones are), if the options say so (a destination without
     // changes of its own). Where the destination's time is newer or only the source's is
     // unknown, its settings stay.
-    let take_settings = source.settings_changed > dest.settings_changed
-        || (dest.settings_changed <= source.settings_changed && options.prefer_source_settings_on_tie);
+    let take_settings = horizon.newer(source.settings_changed, dest.settings_changed)
+        || (!horizon.newer(dest.settings_changed, source.settings_changed)
+            && options.prefer_source_settings_on_tie);
 
     if take_settings {
         if dest.color != source.color {
@@ -1819,10 +1818,10 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, options: &MergeOptio
             dest.history_max_size = source.history_max_size;
             updated.push(MetaField::Settings);
         }
-        dest.settings_changed = dest.settings_changed.max(source.settings_changed);
+        dest.settings_changed = horizon.later(dest.settings_changed, source.settings_changed);
     }
 
-    if source.database_name_changed > dest.database_name_changed {
+    if horizon.newer(source.database_name_changed, dest.database_name_changed) {
         if dest.database_name != source.database_name {
             dest.database_name = source.database_name.clone();
             updated.push(MetaField::DatabaseName);
@@ -1830,7 +1829,10 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, options: &MergeOptio
         dest.database_name_changed = source.database_name_changed;
     }
 
-    if source.database_description_changed > dest.database_description_changed {
+    if horizon.newer(
+        source.database_description_changed,
+        dest.database_description_changed,
+    ) {
         if dest.database_description != source.database_description {
             dest.database_description = source.database_description.clone();
             updated.push(MetaField::DatabaseDescription);
@@ -1838,7 +1840,7 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, options: &MergeOptio
         dest.database_description_changed = source.database_description_changed;
     }
 
-    if source.default_username_changed > dest.default_username_changed {
+    if horizon.newer(source.default_username_changed, dest.default_username_changed) {
         if dest.default_username != source.default_username {
             dest.default_username = source.default_username.clone();
             updated.push(MetaField::DefaultUsername);
@@ -1862,14 +1864,14 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, options: &MergeOptio
     // is not (the newer side has none, or deleted it), the other side's group stays the bin, so
     // that what was put into it is still in the bin and the two directions of a merge agree. When
     // both have a group and the times are equal, the smaller ID is the bin, whichever way it goes.
-    let source_newer = source.recyclebin_changed > dest.recyclebin_changed;
+    let source_newer = horizon.newer(source.recyclebin_changed, dest.recyclebin_changed);
     let (newer_uuid, older_uuid) = if source_newer {
         (source.recyclebin_uuid, dest.recyclebin_uuid)
     } else {
         (dest.recyclebin_uuid, source.recyclebin_uuid)
     };
     let mut recyclebin_uuid = pick_group(newer_uuid, older_uuid);
-    if source.recyclebin_changed == dest.recyclebin_changed
+    if horizon.trust(source.recyclebin_changed) == horizon.trust(dest.recyclebin_changed)
         && exists(dest.recyclebin_uuid)
         && exists(source.recyclebin_uuid)
     {
@@ -1885,17 +1887,20 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, options: &MergeOptio
         dest.recyclebin_enabled = recyclebin_enabled;
         updated.push(MetaField::RecycleBin);
     }
-    dest.recyclebin_changed = dest.recyclebin_changed.max(source.recyclebin_changed);
+    dest.recyclebin_changed = horizon.later(dest.recyclebin_changed, source.recyclebin_changed);
 
     // the same for the group of entry templates: the newer side's, if it is still there
-    let source_templates_newer = source.entry_templates_group_changed > dest.entry_templates_group_changed;
+    let source_templates_newer = horizon.newer(
+        source.entry_templates_group_changed,
+        dest.entry_templates_group_changed,
+    );
     let (newer_templates, older_templates) = if source_templates_newer {
         (source.entry_templates_group, dest.entry_templates_group)
     } else {
         (dest.entry_templates_group, source.entry_templates_group)
     };
     let mut entry_templates_group = pick_group(newer_templates, older_templates);
-    if source.entry_templates_group_changed == dest.entry_templates_group_changed
+    if horizon.trust(source.entry_templates_group_changed) == horizon.trust(dest.entry_templates_group_changed)
         && exists(dest.entry_templates_group)
         && exists(source.entry_templates_group)
     {
@@ -1905,9 +1910,10 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, options: &MergeOptio
         dest.entry_templates_group = entry_templates_group;
         updated.push(MetaField::EntryTemplatesGroup);
     }
-    dest.entry_templates_group_changed = dest
-        .entry_templates_group_changed
-        .max(source.entry_templates_group_changed);
+    dest.entry_templates_group_changed = horizon.later(
+        dest.entry_templates_group_changed,
+        source.entry_templates_group_changed,
+    );
 
     let mut keys: Vec<&String> = source.custom_data.keys().collect();
     keys.sort();
@@ -1918,16 +1924,20 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, options: &MergeOptio
         let take_source = match dest.custom_data.get(key) {
             None => true,
             Some(dest_item) if dest_item == source_item => false,
-            Some(dest_item) => match (
-                dest_item.last_modification_time,
-                source_item.last_modification_time,
-            ) {
-                (Some(dest_time), Some(source_time)) => source_time > dest_time,
-                // a destination item with a timestamp was written by a newer program - keep it
-                (Some(_), None) => false,
-                (None, Some(_)) => true,
-                (None, None) => take_settings,
-            },
+            Some(dest_item) => {
+                let (dest_raw, source_raw) = (
+                    dest_item.last_modification_time,
+                    source_item.last_modification_time,
+                );
+                match (horizon.trust(dest_raw), horizon.trust(source_raw)) {
+                    (Some(dest_time), Some(source_time)) => source_time > dest_time,
+                    // a destination item with a timestamp was written by a newer program - keep it
+                    (Some(_), None) => false,
+                    (None, Some(_)) => true,
+                    // two unknown times are a tie; two that are not believed are not
+                    (None, None) => dest_raw.is_none() && source_raw.is_none() && take_settings,
+                }
+            }
         };
 
         if take_source {
