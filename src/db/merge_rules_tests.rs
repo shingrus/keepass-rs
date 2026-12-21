@@ -1147,6 +1147,50 @@ fn a_cycle_of_two_moves_undoes_the_oldest() {
     }
 }
 
+/// One side moves G2 into G11, the other moves G1 (which holds G11) into G2 and deletes G11: the
+/// moves make a cycle, the oldest is undone, and G11 is then empty and deleted, whichever side is
+/// the destination. (A group that is brought back only as the place of a move that is undone in
+/// the end must not stay; this was a difference between the two directions.)
+#[test]
+fn a_group_deleted_on_one_side_goes_when_the_move_into_it_is_undone_in_a_cycle() {
+    let base = standard();
+    let mut a = base.clone();
+    let mut b = base;
+    move_group(&mut a, G2, G11, 2006);
+    const GA1: u128 = 0x41;
+    const A2: u128 = 0x4a2;
+    add_group(&mut a, G2, GA1, 2020);
+    add_entry(&mut a, GA1, A2, "in the new group", 2028);
+    move_group(&mut b, G1, G2, 2017);
+    clocked(2043, || {
+        b.group_mut(gid(G11)).unwrap().remove();
+        b.deleted_objects.insert(gid(G11).uuid(), Some(at(2043)));
+    });
+
+    let m = assert_converges(&a, &b);
+    check_tree(&m).unwrap();
+    assert!(!m.groups.contains_key(&gid(G11)), "the empty group stays");
+    assert!(m.deleted_objects.contains_key(&gid(G11).uuid()));
+    // the oldest move (A's) was undone, B's stands
+    assert_eq!(parent_of(&m, G2), gid(ROOT));
+    assert_eq!(parent_of(&m, G1), gid(G2));
+    assert_eq!(entry(&m, A2).parent, gid(GA1));
+    // no event says that the group was added
+    for (dest, source) in [(&a, &b), (&b, &a)] {
+        let (merged_db, log) = merged(dest, source);
+        assert!(!merged_db.groups.contains_key(&gid(G11)));
+        assert!(
+            !log.events.iter().any(
+                |event| matches!(event.target, MergeEventTarget::Group(id) if id == gid(G11))
+                    && matches!(event.event_type, MergeEventType::Created)
+            ),
+            "{:?}",
+            log.events
+        );
+        assert_stable(&merged_db, source);
+    }
+}
+
 /// A cycle of three moves (X into Y and Z into X on one side, Y into Z on the other), whatever
 /// the order of their times: the oldest of the three is undone, and nothing else.
 #[test]

@@ -181,10 +181,12 @@ impl Database {
     ///   now. The other side's current version, if it differs in content, is filed in the entry's
     ///   history, and the two histories are united (oldest first, no version twice). The history
     ///   limits of the destination's [Meta][crate::db::Meta] are then applied to every entry whose
-    ///   history changed, as for any edit; with a limit of 0 versions the filed version is dropped
-    ///   again, and the [`MergeEventType::Conflict`] event is the only trace of it. With equal
-    ///   modification times and different content the destination's version stays and the
-    ///   source's is filed. The merge works per entry, not per field.
+    ///   history changed, as for any edit, except that **a version this merge filed as the loser
+    ///   of a conflict is never trimmed by it**: older versions are trimmed to make room for it,
+    ///   and when the limit leaves no room (a limit of 0 versions, or a size limit the version
+    ///   alone exceeds) the history stays over the limit until the next ordinary edit of the
+    ///   entry. With equal modification times and different content the destination's version
+    ///   stays and the source's is filed. The merge works per entry, not per field.
     ///
     ///   A version of the other side that the winner's history already holds is no conflict (that
     ///   side just did not get the later edits): it is an [`MergeEventType::Updated`] when the
@@ -193,7 +195,11 @@ impl Database {
     ///   hold the object, with a deletion time not earlier than the object's last modification
     ///   and location change: then it is deleted. An object changed after its deletion survives.
     ///   A group is deleted only when nothing is left in it. A group that a surviving object
-    ///   needs, because it is in it, is brought back. The records are united.
+    ///   needs, because it is in it, is brought back; but a group that was brought back only as
+    ///   the place of something that, in the end, is not there (a move undone in a cycle) goes
+    ///   again if it is empty. So a group that one side deleted goes if and only if it is empty
+    ///   in the tree that is left, whichever side is the destination. The records are united
+    ///   (the earlier time of two records of one object is kept).
     /// * **Location.** The side with the newer location change time decides an object's parent; a
     ///   parent that does not exist, or a move that would put a group inside itself, falls back
     ///   to the other side's place (of the moves in a cycle, the oldest one is undone, whichever
@@ -201,11 +207,23 @@ impl Database {
     ///   new from the source, in the source's order.
     /// * **Groups** take name, notes, icon, tags and settings from the side with the newer last
     ///   modification time (the destination's when equal).
-    /// * **Metadata** values with their own "changed" time are taken from the source when that is
-    ///   newer; custom data items are merged by key, by their own modification time where they
-    ///   have one. Everything else (key and key derivation settings, history limits, memory
-    ///   protection, which group was last selected) stays as it is in the destination. Custom
-    ///   icons are united.
+    /// * **Metadata** values with their own "changed" time (name, description, default user
+    ///   name, recycle bin, entry templates group) are taken from the source when that is newer;
+    ///   custom data items are merged by key, by their own modification time where they have
+    ///   one. The settings without a time of their own (history limits, memory protection,
+    ///   maintenance history days, master key change recommendation and requirement, colour)
+    ///   follow the time of the settings (`settings_changed`): the source's are taken when that
+    ///   is newer, and also when it is equal or unknown if
+    ///   [`MergeOptions::prefer_source_settings_on_tie`] is set. **The master key and the
+    ///   configuration (key derivation, cipher, compression) are not touched**; a caller that
+    ///   wants the source's configuration copies `config` itself. Which group was last selected
+    ///   and the like are cleared if the group is gone. Custom icons are united; one that an
+    ///   entry, a version or a group uses is not deleted.
+    /// * **Times in the future.** A time of the source later than 24 hours from now (deletion
+    ///   records, modification and location times of entries, versions and groups, times of
+    ///   metadata and custom data) is taken as now, written clamped, counted in
+    ///   [`MergeLog::clamped_times`] and warned about: a file cannot win every comparison for
+    ///   ever by a date in the year 3000.
     /// * **Attachments** are matched by their content: every version of every entry keeps exactly
     ///   the data it had, with its protection flag, and the pool of the result holds no item that
     ///   nothing refers to.
@@ -216,6 +234,9 @@ impl Database {
     /// has no finer times): there the destination's version stays, or a group had to be taken out
     /// of more than one cycle of moves (both directions then give a valid tree, not always the
     /// same one).
+    ///
+    /// Anything that could not be put where it belongs (a parent that is not there) is listed in
+    /// [`MergeLog::unplaced`]: a caller that may not lose anything refuses the merge then.
     ///
     /// Everything is checked before anything is changed only as far as the roots go: the
     /// databases must have the same root group ([`MergeError::DifferentRoots`]). Merge into a
@@ -706,14 +727,23 @@ fn merge_tree(dest: &mut Database, source: &Database, log: &mut MergeLog, touche
     // the groups on both sides
     merge_groups(dest, source, &source_groups, log);
 
-    // groups that only the destination has and the source deleted, once they are empty (the ones
-    // furthest down first, so that a group whose subgroups went can go too)
+    // The deletion of a group is decided on the tree that is left, the same way from both sides:
+    // a group that one side deleted goes if it is empty now, the ones furthest down first, so
+    // that a group whose subgroups went can go too. Two kinds: groups that only the destination
+    // has and the source deleted, and groups that this merge brought back (as the place of
+    // something) and the destination had deleted, when that something was put elsewhere in the
+    // end (a move undone to break a cycle) and nothing else is in them.
     for id in groups_in_order(dest).into_iter().rev() {
-        if source.groups.contains_key(&id) {
-            continue;
-        }
-        let Some(&deleted) = source.deleted_objects.get(&id.uuid()) else {
-            continue;
+        let (deleted, brought_back) = match (source.groups.contains_key(&id), add_groups.contains(&id)) {
+            (false, _) => match source.deleted_objects.get(&id.uuid()) {
+                Some(&deleted) => (deleted, false),
+                None => continue,
+            },
+            (true, true) => match dest.deleted_objects.get(&id.uuid()) {
+                Some(&deleted) => (deleted, true),
+                None => continue,
+            },
+            (true, false) => continue,
         };
         let Some(group) = dest.groups.get(&id) else {
             continue;
@@ -729,10 +759,18 @@ fn merge_tree(dest: &mut Database, source: &Database, log: &mut MergeLog, touche
             group.remove();
         }
         dest.deleted_objects.insert(id.uuid(), deleted);
-        log.events.push(MergeEvent {
-            target: MergeEventTarget::Group(id),
-            event_type: MergeEventType::Deleted,
-        });
+        if brought_back {
+            // it was never there for the caller: no event for it
+            log.events.retain(|event| {
+                !(matches!(event.target, MergeEventTarget::Group(group) if group == id)
+                    && matches!(event.event_type, MergeEventType::Created))
+            });
+        } else {
+            log.events.push(MergeEvent {
+                target: MergeEventTarget::Group(id),
+                event_type: MergeEventType::Deleted,
+            });
+        }
     }
 }
 
