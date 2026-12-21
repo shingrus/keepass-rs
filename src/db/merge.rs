@@ -12,7 +12,10 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    db::{Attachment, AttachmentId, CustomIcon, CustomIconId, Entry, EntryId, Group, GroupId, History, Times},
+    db::{
+        Attachment, AttachmentId, AutoType, CustomIcon, CustomIconId, Entry, EntryId, Group, GroupId, History,
+        Icon, Times,
+    },
     Database,
 };
 
@@ -348,11 +351,36 @@ fn merge_tree(dest: &mut Database, source: &Database, log: &mut MergeLog, touche
         .collect();
     // a group that something that stays is in comes back too, with the groups above it, however
     // it was deleted: nothing may be lost for want of a place to put it
-    let needed_places = alive_entries
+    let mut needed_places: Vec<GroupId> = alive_entries
         .iter()
         .filter_map(|id| source.entries.get(id).map(|entry| entry.parent))
-        .chain(add_groups.iter().copied().collect::<Vec<_>>());
-    for start in needed_places.collect::<Vec<_>>() {
+        .chain(add_groups.iter().copied().collect::<Vec<_>>())
+        .collect();
+    // ... and so does the group that an object both sides have was moved into on the source's
+    // side, later than the destination placed it, when the destination deleted that group
+    for id in &source_entries {
+        if let (Some(theirs), Some(ours)) = (source.entries.get(id), dest.entries.get(id)) {
+            if theirs.parent != ours.parent
+                && !dest.groups.contains_key(&theirs.parent)
+                && theirs.times.location_changed > ours.times.location_changed
+            {
+                needed_places.push(theirs.parent);
+            }
+        }
+    }
+    for id in &source_groups {
+        if let (Some(theirs), Some(ours)) = (source.groups.get(id), dest.groups.get(id)) {
+            if let Some(parent) = theirs.parent {
+                if theirs.parent != ours.parent
+                    && !dest.groups.contains_key(&parent)
+                    && theirs.times.location_changed > ours.times.location_changed
+                {
+                    needed_places.push(parent);
+                }
+            }
+        }
+    }
+    for start in needed_places {
         let mut current = Some(start);
         let mut steps = 0;
         while let Some(id) = current {
@@ -813,13 +841,15 @@ fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: 
         loser.history = None;
         (loser, &here_history)
     };
-    let loser_differs = differ;
-    // a loser the winner's history holds is no conflict: that side just lacks later edits
-    let represented = !loser_differs
-        || winner_history
-            .entries
-            .iter()
-            .any(|version| are_versions_identical(dest, version, &loser));
+    // a loser whose contents the winner's history holds (the very version, or one that only
+    // differs in its times: a move, or a change that was undone) is no conflict: that side just
+    // lacks later edits, and nothing is lost, so there is nothing to file
+    let in_history = winner_history
+        .entries
+        .iter()
+        .any(|version| are_versions_identical(dest, version, &loser) || !states_differ(dest, version, &loser));
+    let loser_differs = differ && !in_history;
+    let represented = !differ || in_history;
 
     // the history: both united, with the loser filed
     let mut history = if source_wins || !history_covers(dest, &here_history, &there_history) {
@@ -1208,9 +1238,9 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) 
 
     // Only point at a group that exists after the merge, preferring the newer side's choice.
     let dest_groups = &dest_db.groups;
+    let exists =
+        |uuid: Option<Uuid>| uuid.is_some_and(|uuid| dest_groups.contains_key(&GroupId::from_uuid(uuid)));
     let pick_group = |preferred: Option<Uuid>, alternative: Option<Uuid>| {
-        let exists =
-            |uuid: Option<Uuid>| uuid.is_some_and(|uuid| dest_groups.contains_key(&GroupId::from_uuid(uuid)));
         if !exists(preferred) && exists(alternative) {
             alternative
         } else {
@@ -1218,17 +1248,34 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) 
         }
     };
 
-    let dest = &mut dest_db.meta;
-
-    if source.recyclebin_changed > dest.recyclebin_changed {
-        let recyclebin_uuid = pick_group(source.recyclebin_uuid, dest.recyclebin_uuid);
-        if dest.recyclebin_uuid != recyclebin_uuid || dest.recyclebin_enabled != source.recyclebin_enabled {
-            dest.recyclebin_uuid = recyclebin_uuid;
-            dest.recyclebin_enabled = source.recyclebin_enabled;
-            updated.push(MetaField::RecycleBin);
-        }
-        dest.recyclebin_changed = source.recyclebin_changed;
+    // The recycle bin: the newer side's setting, and its group if that is still there. When it
+    // is not (the newer side has none, or deleted it), the other side's group stays the bin, so
+    // that what was put into it is still in the bin and the two directions of a merge agree. When
+    // both have a group and the times are equal, the smaller ID is the bin, whichever way it goes.
+    let source_newer = source.recyclebin_changed > dest.recyclebin_changed;
+    let (newer_uuid, older_uuid) = if source_newer {
+        (source.recyclebin_uuid, dest.recyclebin_uuid)
+    } else {
+        (dest.recyclebin_uuid, source.recyclebin_uuid)
+    };
+    let mut recyclebin_uuid = pick_group(newer_uuid, older_uuid);
+    if source.recyclebin_changed == dest.recyclebin_changed
+        && exists(dest.recyclebin_uuid)
+        && exists(source.recyclebin_uuid)
+    {
+        recyclebin_uuid = dest.recyclebin_uuid.min(source.recyclebin_uuid);
     }
+    let recyclebin_enabled = if source_newer {
+        source.recyclebin_enabled
+    } else {
+        dest.recyclebin_enabled
+    };
+    if dest.recyclebin_uuid != recyclebin_uuid || dest.recyclebin_enabled != recyclebin_enabled {
+        dest.recyclebin_uuid = recyclebin_uuid;
+        dest.recyclebin_enabled = recyclebin_enabled;
+        updated.push(MetaField::RecycleBin);
+    }
+    dest.recyclebin_changed = dest.recyclebin_changed.max(source.recyclebin_changed);
 
     if source.entry_templates_group_changed > dest.entry_templates_group_changed {
         let entry_templates_group = pick_group(source.entry_templates_group, dest.entry_templates_group);
@@ -1382,6 +1429,19 @@ fn entries_differ(db: &Database, a: &Entry, b: &Entry) -> bool {
         entry.attachments.clear();
         entry.parent = a.parent;
         entry.previous_parent_group = a.previous_parent_group;
+        // What other programs write for what a file leaves out (KeePassXC saves every entry with
+        // the first icon and an enabled Auto-Type block): the same entry, not a change.
+        if entry.icon.is_none() {
+            entry.icon = Some(Icon::BuiltIn(0));
+        }
+        let mut autotype = entry.autotype.take().unwrap_or(AutoType {
+            enabled: true,
+            ..AutoType::default()
+        });
+        if autotype.default_sequence.as_deref() == Some("") {
+            autotype.default_sequence = None;
+        }
+        entry.autotype = Some(autotype);
         entry
     };
     strip(a) != strip(b)

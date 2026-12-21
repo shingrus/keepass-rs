@@ -1003,10 +1003,11 @@ fn location_changed_ends_as_the_later_without_a_move() {
     }
 }
 
-/// A move to a group that does not exist in the destination (the destination deleted it) keeps
-/// the place and logs a warning, for an entry and for a group.
+/// A move into a group that the destination deleted (and so does not have) brings the group
+/// back, for an entry and for a group: the destination did not know of the move, and when the
+/// merge goes the other way the group is not empty and stays, so both ways end the same.
 #[test]
-fn a_move_to_a_missing_group_keeps_the_place_and_warns() {
+fn a_move_into_a_group_the_destination_deleted_brings_it_back() {
     let gn = 0x40;
     // an entry
     let base = standard();
@@ -1016,18 +1017,15 @@ fn a_move_to_a_missing_group_keeps_the_place_and_warns() {
     move_entry(&mut source, E1, gn, 200);
     dest.deleted_objects.insert(gid(gn).uuid(), Some(at(300)));
     let (m, log) = merged(&dest, &source);
-    assert_eq!(entry(&m, E1).parent, gid(G1));
-    assert!(!m.groups.contains_key(&gid(gn)));
-    assert!(has_warning(&log, "Cannot move entry"), "{:?}", log.warnings);
-    // (the tracked move filed a version in the source's history, which is united)
-    assert!(
-        entry_events(&log, E1)
-            .iter()
-            .all(|e| matches!(e, MergeEventType::Updated)),
-        "{:?}",
-        log.events
-    );
+    assert_eq!(entry(&m, E1).parent, gid(gn));
+    assert!(m.groups.contains_key(&gid(gn)));
+    assert!(!m.deleted_objects.contains_key(&gid(gn).uuid()));
+    assert!(!has_warning(&log, "Cannot move entry"), "{:?}", log.warnings);
+    check_tree(&m).unwrap();
     assert_stable(&m, &source);
+    // and the other way round
+    let (back, _) = merged(&source, &dest);
+    assert_eq!(entry(&back, E1).parent, gid(gn));
 
     // a group
     let base = standard();
@@ -1037,10 +1035,9 @@ fn a_move_to_a_missing_group_keeps_the_place_and_warns() {
     move_group(&mut source, G2, gn, 200);
     dest.deleted_objects.insert(gid(gn).uuid(), Some(at(300)));
     let (m, log) = merged(&dest, &source);
-    assert_eq!(group(&m, G2).parent, Some(gid(ROOT)));
-    assert!(!m.groups.contains_key(&gid(gn)));
-    assert!(has_warning(&log, "Cannot move group"), "{:?}", log.warnings);
-    assert!(group_events(&log, G2).is_empty(), "{:?}", log.events);
+    assert_eq!(group(&m, G2).parent, Some(gid(gn)));
+    assert!(m.groups.contains_key(&gid(gn)));
+    assert!(!has_warning(&log, "Cannot move group"), "{:?}", log.warnings);
     check_tree(&m).unwrap();
     assert_stable(&m, &source);
 }
@@ -2209,4 +2206,88 @@ fn random_changes_with_untracked_moves_merge_soundly() {
 #[test]
 fn random_changes_without_entry_moves_merge_soundly() {
     run_random_cases(EntryMoves::Never);
+}
+
+/// A newer side that has no recycle bin (or lost it) does not take the other side's bin away:
+/// the bin that exists stays, whichever way the merge goes.
+#[test]
+fn a_bin_the_newer_side_lacks_is_kept_from_the_other_side() {
+    let base = standard();
+    let mut a = base.clone();
+    let mut b = base;
+    a.meta.recyclebin_enabled = Some(true);
+    a.meta.recyclebin_uuid = Some(gid(G2).uuid());
+    a.meta.recyclebin_changed = Some(at(100));
+    b.meta.recyclebin_enabled = Some(true);
+    b.meta.recyclebin_uuid = None;
+    b.meta.recyclebin_changed = Some(at(200));
+    for (dest, source) in [(&a, &b), (&b, &a)] {
+        let (m, _) = merged(dest, source);
+        assert_eq!(m.meta.recyclebin_uuid, Some(gid(G2).uuid()));
+        assert_eq!(m.meta.recyclebin_enabled, Some(true));
+        assert_eq!(m.meta.recyclebin_changed, Some(at(200)));
+    }
+}
+
+/// With equal times and two different bins, the smaller ID is the bin in both directions.
+#[test]
+fn bins_with_equal_times_are_decided_by_their_ids() {
+    let base = standard();
+    let mut a = base.clone();
+    let mut b = base;
+    a.meta.recyclebin_uuid = Some(gid(G2).uuid());
+    b.meta.recyclebin_uuid = Some(gid(G1).uuid());
+    a.meta.recyclebin_changed = Some(at(100));
+    b.meta.recyclebin_changed = Some(at(100));
+    for (dest, source) in [(&a, &b), (&b, &a)] {
+        let (m, _) = merged(dest, source);
+        assert_eq!(m.meta.recyclebin_uuid, Some(gid(G1).uuid()));
+    }
+}
+
+/// A side that moved an entry and then edited it, against a side that did nothing: the other
+/// side's version is nothing but an older version of the same contents, so it is no conflict and
+/// no version is filed for it, in both directions.
+#[test]
+fn a_move_and_an_edit_against_an_untouched_entry_is_no_conflict() {
+    let base = standard();
+    let mut a = base.clone();
+    let b = base;
+    move_entry(&mut a, E1, G2, 200);
+    edit(&mut a, E1, "edited", 300);
+    for (dest, source) in [(&a, &b), (&b, &a)] {
+        let (m, log) = merged(dest, source);
+        assert_eq!(title(&m, E1), "edited");
+        assert!(
+            !log.events
+                .iter()
+                .any(|e| matches!(e.event_type, MergeEventType::Conflict { .. })),
+            "{:?}",
+            log.events
+        );
+        assert_eq!(history_titles(&m, E1), history_titles(&a, E1));
+    }
+}
+
+/// What another program writes for what a file leaves out (the first icon, an enabled Auto-Type
+/// block with no sequence) is not a change: no conflict, no version filed, both directions.
+#[test]
+fn defaults_another_program_writes_are_not_a_change() {
+    let base = standard();
+    let a = base.clone();
+    let mut b = base;
+    {
+        let e = b.entries.get_mut(&eid(E1)).unwrap();
+        e.icon = Some(Icon::BuiltIn(0));
+        e.autotype = Some(AutoType {
+            enabled: true,
+            default_sequence: Some(String::new()),
+            ..AutoType::default()
+        });
+    }
+    for (dest, source) in [(&a, &b), (&b, &a)] {
+        let (m, log) = merged(dest, source);
+        assert!(entry_events(&log, E1).is_empty(), "{:?}", log.events);
+        assert!(history_titles(&m, E1).is_empty());
+    }
 }
