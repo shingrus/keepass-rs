@@ -158,7 +158,9 @@ impl Database {
     /// Merging a database with itself changes nothing, and merging twice is the same as merging
     /// once. Two merges in opposite directions give the same entries, groups and histories,
     /// unless an entry or group was changed on both sides within the same second (the file format
-    /// has no finer times): there the destination's version stays.
+    /// has no finer times): there the destination's version stays, or a group had to be taken out
+    /// of more than one cycle of moves (both directions then give a valid tree, not always the
+    /// same one).
     ///
     /// Everything is checked before anything is changed only as far as the roots go: the
     /// databases must have the same root group ([`MergeError::DifferentRoots`]). Merge into a
@@ -1075,6 +1077,19 @@ fn icon_without_refs(icon: &CustomIcon) -> CustomIcon {
     icon
 }
 
+/// Whether an entry (or one of its versions) or a group of the database has the custom icon.
+fn icon_is_used(db: &Database, id: CustomIconId) -> bool {
+    let wanted = Some(Icon::Custom(id));
+    db.groups.values().any(|group| group.icon == wanted)
+        || db.entries.values().any(|entry| {
+            entry.icon == wanted
+                || entry
+                    .history
+                    .as_ref()
+                    .is_some_and(|history| history.entries.iter().any(|version| version.icon == wanted))
+        })
+}
+
 /// Merge custom icons: add the ones the destination does not have, remove the ones the source
 /// deleted and update the older ones
 fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) -> Result<(), MergeError> {
@@ -1086,7 +1101,9 @@ fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog)
         #[allow(clippy::unwrap_used)] // id is guaranteed to exist
         let source_icon = source_db.custom_icons.get(&id).unwrap();
 
-        if let Some(deletion_time) = dest_db.deleted_objects.get(&id.uuid()) {
+        // an icon that something still uses is never left out: nothing may point at a missing icon
+        let used = icon_is_used(source_db, id);
+        if let Some(deletion_time) = dest_db.deleted_objects.get(&id.uuid()).filter(|_| !used) {
             let source_last_modification = source_icon.last_modification_time;
 
             if let (Some(deletion_time), Some(source_last_modification)) =
@@ -1121,7 +1138,11 @@ fn merge_icons(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog)
         #[allow(clippy::unwrap_used)] // id is guaranteed to exist
         let dest_icon = dest_db.custom_icons.get(&id).unwrap();
 
-        if let Some(deletion_time) = source_db.deleted_objects.get(&id.uuid()) {
+        if let Some(deletion_time) = source_db
+            .deleted_objects
+            .get(&id.uuid())
+            .filter(|_| !icon_is_used(dest_db, id))
+        {
             let dest_last_modification = dest_icon.last_modification_time;
 
             if let (Some(deletion_time), Some(dest_last_modification)) = (deletion_time, dest_last_modification)
@@ -1277,14 +1298,27 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog) 
     }
     dest.recyclebin_changed = dest.recyclebin_changed.max(source.recyclebin_changed);
 
-    if source.entry_templates_group_changed > dest.entry_templates_group_changed {
-        let entry_templates_group = pick_group(source.entry_templates_group, dest.entry_templates_group);
-        if dest.entry_templates_group != entry_templates_group {
-            dest.entry_templates_group = entry_templates_group;
-            updated.push(MetaField::EntryTemplatesGroup);
-        }
-        dest.entry_templates_group_changed = source.entry_templates_group_changed;
+    // the same for the group of entry templates: the newer side's, if it is still there
+    let source_templates_newer = source.entry_templates_group_changed > dest.entry_templates_group_changed;
+    let (newer_templates, older_templates) = if source_templates_newer {
+        (source.entry_templates_group, dest.entry_templates_group)
+    } else {
+        (dest.entry_templates_group, source.entry_templates_group)
+    };
+    let mut entry_templates_group = pick_group(newer_templates, older_templates);
+    if source.entry_templates_group_changed == dest.entry_templates_group_changed
+        && exists(dest.entry_templates_group)
+        && exists(source.entry_templates_group)
+    {
+        entry_templates_group = dest.entry_templates_group.min(source.entry_templates_group);
     }
+    if dest.entry_templates_group != entry_templates_group {
+        dest.entry_templates_group = entry_templates_group;
+        updated.push(MetaField::EntryTemplatesGroup);
+    }
+    dest.entry_templates_group_changed = dest
+        .entry_templates_group_changed
+        .max(source.entry_templates_group_changed);
 
     let mut keys: Vec<&String> = source.custom_data.keys().collect();
     keys.sort();

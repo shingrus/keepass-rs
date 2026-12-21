@@ -2291,3 +2291,38 @@ fn defaults_another_program_writes_are_not_a_change() {
         assert!(history_titles(&m, E1).is_empty());
     }
 }
+
+/// A custom icon that the other side deleted stays when an entry on either side uses it, in both
+/// directions; one nobody uses goes.
+#[test]
+fn a_deleted_icon_that_an_entry_uses_stays() {
+    let id = CustomIconId::from_uuid(Uuid::from_u128(0xa1));
+    let unused = CustomIconId::from_uuid(Uuid::from_u128(0xa2));
+    let icon = |id: CustomIconId| CustomIcon {
+        id,
+        entries: HashSet::new(),
+        groups: HashSet::new(),
+        name: None,
+        last_modification_time: Some(at(50)),
+        data: vec![1, 2, 3],
+    };
+    let mut base = standard();
+    base.custom_icons.insert(id, icon(id));
+    base.custom_icons.insert(unused, icon(unused));
+    let mut a = base.clone();
+    let mut b = base;
+    // b deletes both icons; a makes an entry use one of them
+    for icon in [id, unused] {
+        b.custom_icons.remove(&icon);
+        b.deleted_objects.insert(icon.uuid(), Some(at(100)));
+    }
+    a.entries.get_mut(&eid(E1)).unwrap().icon = Some(Icon::Custom(id));
+    a.entries.get_mut(&eid(E1)).unwrap().times.last_modification = Some(at(200));
+    a.rebuild_icon_refs();
+    for (dest, source) in [(&a, &b), (&b, &a)] {
+        let (m, _) = merged(dest, source);
+        assert!(m.custom_icons.contains_key(&id), "the icon in use stays");
+        assert!(!m.custom_icons.contains_key(&unused), "the unused one goes");
+        assert_eq!(entry(&m, E1).icon, Some(Icon::Custom(id)));
+    }
+}
