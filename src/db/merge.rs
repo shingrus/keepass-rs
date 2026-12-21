@@ -124,8 +124,28 @@ pub struct MergeLog {
     pub unplaced: Vec<MergeEventTarget>,
     /// How many times of the source were later than 24 hours from now (implausible) and are not
     /// the destination's own: such a time is not trusted in any comparison and never rewritten
-    /// (see [`Database::merge`]).
+    /// (see [`Database::merge`]). Every source time that took part in a comparison and that the
+    /// destination does not hold identically is counted, whether it was the loser of that
+    /// comparison or not.
     pub implausible_times: usize,
+    /// The versions of the destination that lost against the source's, were put in the history
+    /// (the source's file has not got them in its history) and are protected from the limits of
+    /// this merge: the entry and the digest of the version (see [`Database::entry_versions`]).
+    /// A caller that writes the merged database somewhere has something to write because of
+    /// each of them, and may want to pass them to its later merges
+    /// ([`MergeOptions::protected_versions`]) until it has.
+    pub filed_destination_versions: Vec<(EntryId, [u8; 32])>,
+}
+
+/// The versions of one entry, by digest: see [`Database::entry_versions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntryVersions {
+    /// The digest of the entry as it is now, as a version of its history would be.
+    pub current: [u8; 32],
+    /// The digests of the versions in its history.
+    pub history: HashSet<[u8; 32]>,
+    /// The modification time of the entry lies more than 24 hours in the future.
+    pub implausible: bool,
 }
 
 /// What a merge is asked to do beyond the rules that apply always.
@@ -151,9 +171,10 @@ pub struct MergeOptions {
     /// the source's version is strictly newer and differs, and the destination did not change the
     /// entry since the ancestor. That is the ordinary case of another program having edited the
     /// entry: it is no conflict, the event is an update, the destination's old version is put in
-    /// the history like an ordinary edit puts it (unless the winner's history holds it), and,
-    /// when the winner's history does not hold it, it is protected from this merge's history
-    /// limits like a conflict's loser (with a limit of 0 versions it is not kept). In every other case the options change nothing.
+    /// the history like an ordinary edit puts it (unless the winner's history holds it), and it
+    /// is protected from this merge's history limits like a conflict's loser (when the winner's
+    /// history holds it as some version, that version is protected; with a limit of 0 versions it
+    /// is not kept). In every other case the options change nothing.
     ///
     /// Deletions ignore the options: they are decided by the times alone.
     pub unchanged_in_destination: HashSet<EntryId>,
@@ -169,6 +190,22 @@ pub struct MergeOptions {
     /// copy, a restored backup, a sync conflict resolved the wrong way round, can never take an
     /// entry from the destination, whatever the options say.
     pub unchanged_in_source: HashSet<EntryId>,
+
+    /// Versions in the histories of the destination that this merge must not trim, by entry (the
+    /// digests of [`Database::entry_versions`], or of [`MergeLog::filed_destination_versions`]):
+    /// a caller that filed a version in an earlier merge and has not yet written it anywhere
+    /// passes it here, so that the limits of a later merge do not take it away before it is
+    /// written. Like the version that this merge itself filed as a loser, it can make the history
+    /// longer than the limit; a digest that no version of the history has is ignored. Only the
+    /// entries whose history this merge changes (or finds over the limits) have the limits
+    /// applied at all.
+    pub protected_versions: HashMap<EntryId, HashSet<[u8; 32]>>,
+
+    /// Entries of which this merge leaves the contents and the history exactly as the
+    /// destination has them, whatever the source has (their place is still merged). For a caller
+    /// that asks "would the source change anything?" and knows that, for these entries, nothing
+    /// that the source has is worth writing.
+    pub ignore_entry_contents: HashSet<EntryId>,
 }
 
 impl MergeOptions {
@@ -190,6 +227,20 @@ impl MergeOptions {
     #[must_use]
     pub fn unchanged_in_source(mut self, entries: HashSet<EntryId>) -> Self {
         self.unchanged_in_source = entries;
+        self
+    }
+
+    /// Set [`MergeOptions::protected_versions`].
+    #[must_use]
+    pub fn protected_versions(mut self, versions: HashMap<EntryId, HashSet<[u8; 32]>>) -> Self {
+        self.protected_versions = versions;
+        self
+    }
+
+    /// Set [`MergeOptions::ignore_entry_contents`].
+    #[must_use]
+    pub fn ignore_entry_contents(mut self, entries: HashSet<EntryId>) -> Self {
+        self.ignore_entry_contents = entries;
         self
     }
 }
@@ -257,8 +308,9 @@ impl Database {
     ///   side did not change the entry since, that is the ordinary case of another program
     ///   having edited it: no conflict is reported, the event is an update, the loser's version
     ///   is put in the history like an ordinary edit puts it (unless the winner's history holds
-    ///   it) **and, when the winner's history does not hold it, is protected from this merge's
-    ///   limits exactly like a conflict's loser**: it may be a version that the winner never saw (a stale device that edited an older version
+    ///   it) **and is protected from this merge's limits exactly like a conflict's loser** (when
+    ///   the winner's history holds it as some version, that version is the one protected): it
+    ///   may be a version that the winner never saw (a stale device that edited an older version
     ///   several times), and a version that nobody has seen must not be trimmed on the spot. The
     ///   one exception is a history limit of 0 versions: then it is not kept. In every other
     ///   case the rules above apply, as they do without the options: a conflict, with a
@@ -316,8 +368,9 @@ impl Database {
     ///   version is the loser, filed and protected like any loser; the merged entry or group has
     ///   the winner's own times. A deletion is never believed against an object, or an object
     ///   against a deletion, when either time is implausible: the object stays (and the record is
-    ///   not kept for it). The number of implausible times of the source that took part and are
-    ///   not held identically by the destination is in [`MergeLog::implausible_times`], with a
+    ///   not kept for it). Every implausible time of the source, among the times that a merge
+    ///   compares, that the destination does not hold identically is counted in
+    ///   [`MergeLog::implausible_times`] (whether or not the comparison went against it), with a
     ///   warning; merging an identical copy, or a file re-saved without a change, gives an empty
     ///   log whatever the dates are. The times of history versions and of the custom data of
     ///   entries and groups are not compared: they are what makes a version the same version.
@@ -356,6 +409,45 @@ impl Database {
         self.entries
             .iter()
             .map(|(id, entry)| (*id, digests.state(self, entry)))
+            .collect()
+    }
+
+    /// The identity of the current version and of every version in the history of each entry in
+    /// `ids` (the others are not looked at, which is what makes this cheap when only a few matter):
+    /// digests that are the same for two versions exactly when they hold the same contents and
+    /// the same times a file stores for a version (see [`MergeOptions::protected_versions`] and
+    /// [`MergeLog::filed_destination_versions`]). The values are only good for comparing with
+    /// ones made by the same version of this library.
+    pub fn entry_versions(&self, ids: &HashSet<EntryId>) -> HashMap<EntryId, EntryVersions> {
+        let digests = Digests::default();
+        let horizon = Horizon::new(Times::now());
+        ids.iter()
+            .filter_map(|id| self.entries.get(id).map(|entry| (*id, entry)))
+            .map(|(id, entry)| {
+                let history = entry
+                    .history
+                    .iter()
+                    .flat_map(|history| history.entries.iter())
+                    .map(|version| digests.version(self, version))
+                    .collect();
+                let versions = EntryVersions {
+                    current: digests.version(self, entry),
+                    history,
+                    implausible: horizon.is_implausible(entry.times.last_modification),
+                };
+                (id, versions)
+            })
+            .collect()
+    }
+
+    /// The entries whose modification time lies more than 24 hours in the future (see
+    /// [`Database::merge`]).
+    pub fn implausible_entries(&self) -> HashSet<EntryId> {
+        let horizon = Horizon::new(Times::now());
+        self.entries
+            .iter()
+            .filter(|(_, entry)| horizon.is_implausible(entry.times.last_modification))
+            .map(|(id, _)| *id)
             .collect()
     }
 
@@ -399,11 +491,14 @@ impl Database {
             if !seen.insert(id) {
                 continue;
             }
-            let keep: HashSet<[u8; 32]> = touched
+            let mut keep: HashSet<[u8; 32]> = touched
                 .protected
                 .get(&id)
                 .map(|versions| versions.iter().copied().collect())
                 .unwrap_or_default();
+            if let Some(owed) = options.protected_versions.get(&id) {
+                keep.extend(owed.iter().copied());
+            }
             let digests = &touched.digests;
             self.enforce_history_limits_keeping(id, &|db, version| {
                 !keep.is_empty() && keep.contains(&digests.version(db, version))
@@ -1263,7 +1358,10 @@ fn merge_entry(
             horizon.later(entry.times.location_changed, source.times.location_changed);
     }
 
-    // what it is
+    // what it is (not for an entry the caller has no use for the source's contents of)
+    if options.ignore_entry_contents.contains(&id) {
+        return;
+    }
     let Some(here) = dest.entries.get(&id) else {
         return;
     };
@@ -1334,11 +1432,15 @@ fn merge_entry(
     let loser_differs = differ && !in_history;
     // The loser is protected from the limits of this merge, a conflict or not (the ordinary reload
     // of a file that another program edited is no conflict, but its loser may be a version that
-    // the winner never saw). Not with a history limit of 0 versions (there is no room for any
-    // version and the ordinary reload leaves nothing over the limit), and not when the winner's
-    // history holds the loser already (nothing is unseen: the limits treat it like any version).
+    // the winner never saw). When the winner's history holds the loser as some version, that
+    // version is protected (it may be the only place the loser's contents are, and the union of
+    // the histories may push it out). Not with a history limit of 0 versions for the ordinary
+    // reload (there is no room for any version and it leaves nothing over the limit).
     let limit_zero = dest.meta.history_max_items == Some(0);
-    if differ && !(plain_update && (limit_zero || in_history)) {
+    if differ && !(plain_update && limit_zero) {
+        if source_wins && loser_differs {
+            log.filed_destination_versions.push((id, loser_digest));
+        }
         // the limits of the history do not take away the version that lost, nor the one of the
         // winner's history that stands for it
         let protected = touched.protected.entry(id).or_default();

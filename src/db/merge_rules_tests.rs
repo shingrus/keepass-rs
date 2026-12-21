@@ -2302,6 +2302,22 @@ fn check_random_case_at_a_fixed_time(case: u64, moves: EntryMoves, mode: Mode) -
     let mut report = |kind: &'static str, text: String| {
         problems.push((kind, format!("{}\n    operations: {:#?}", text, operations)));
     };
+    // every version that a merge says it filed (and protected) is in the history it made
+    for (name, db, log) in [("A.merge(B)", &ab, &log_ab), ("B.merge(A)", &ba, &log_ba)] {
+        let filed: HashSet<EntryId> = log.filed_destination_versions.iter().map(|(id, _)| *id).collect();
+        let versions = db.entry_versions(&filed);
+        for (id, digest) in &log.filed_destination_versions {
+            if !versions.get(id).is_some_and(|v| v.history.contains(digest)) {
+                report(
+                    "filed",
+                    format!(
+                        "{}: the version filed for entry {} is not in its history",
+                        name, id
+                    ),
+                );
+            }
+        }
+    }
     for (name, db) in [("A.merge(B)", &ab), ("B.merge(A)", &ba)] {
         if let Err(text) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.assert_refs_consistent()))
@@ -3339,6 +3355,165 @@ fn a_loser_the_winner_never_saw_is_kept_without_a_conflict() {
     let (m, log) = merged_with(&dest, &source, &options);
     assert_eq!(history_titles(&m, E1), Vec::<String>::new());
     assert_eq!(conflicts_in(&log), 0);
+}
+
+/// The destination's version that lost is in `filed_destination_versions` exactly when the merge
+/// put it in the history and protected it: not when the winner's history held it, not when the
+/// source lost, not with a limit of 0 for an ordinary update.
+#[test]
+fn the_log_names_the_destination_versions_that_were_filed_and_protected() {
+    let mut base = standard();
+    base.meta.history_max_items = Some(2);
+    let mut dest = base.clone();
+    edit(&mut dest, E1, "unseen", 15);
+    let mut source = base.clone();
+    edit(&mut source, E1, "stale", 20);
+    let update = MergeOptions::default().unchanged_in_destination(ids(&[E1]));
+
+    // an ordinary update and a conflict alike
+    for options in [update.clone(), MergeOptions::default()] {
+        let (m, log) = merged_with(&dest, &source, &options);
+        let versions = m.entry_versions(&ids(&[E1]));
+        assert_eq!(log.filed_destination_versions.len(), 1);
+        let (id, digest) = log.filed_destination_versions[0];
+        assert_eq!(id, eid(E1));
+        assert!(versions[&eid(E1)].history.contains(&digest));
+        // (the version is the destination's: its digest is the one the destination had)
+        assert_eq!(dest.entry_versions(&ids(&[E1]))[&eid(E1)].current, digest);
+    }
+    // the source lost: the destination's version stays, nothing of the destination's is filed
+    let (_, log) = merged_with(&source, &dest, &MergeOptions::default());
+    assert!(log.filed_destination_versions.is_empty());
+    // the winner's history holds the loser (the destination is the base, the source edited it)
+    let (_, log) = merged_with(&base, &source, &update);
+    assert!(log.filed_destination_versions.is_empty());
+    // a limit of 0 keeps nothing of an ordinary update
+    let mut zero = dest.clone();
+    zero.meta.history_max_items = Some(0);
+    let (_, log) = merged_with(&zero, &source, &update);
+    assert!(log.filed_destination_versions.is_empty());
+}
+
+/// The loser's contents are held by the winner's history only as an OLD version (the destination
+/// changed the title and put it back, the file's author edited later): the version that stands
+/// for the loser is protected too, or the union of the histories pushes it out and the contents
+/// are nowhere.
+#[test]
+fn the_version_of_the_winners_history_that_holds_the_loser_is_protected() {
+    let mut base = standard();
+    base.meta.history_max_items = Some(2);
+    let mut dest = base.clone();
+    edit(&mut dest, E1, "changed", 15);
+    edit(&mut dest, E1, "base", 17); // put back
+    let mut source = base.clone();
+    edit(&mut source, E1, "b1", 20);
+    edit(&mut source, E1, "b2", 22);
+    for options in [
+        MergeOptions::default().unchanged_in_destination(ids(&[E1])),
+        MergeOptions::default(),
+    ] {
+        let (m, log) = merged_with(&dest, &source, &options);
+        assert_eq!(title(&m, E1), "b2");
+        assert!(
+            history_titles(&m, E1).contains(&"base".to_string()),
+            "{:?}",
+            history_titles(&m, E1)
+        );
+        // (it is the winner's own version: nothing was filed from the destination)
+        assert!(log.filed_destination_versions.is_empty());
+        // and the next edit applies the limit
+        let mut edited = m.clone();
+        edit(&mut edited, E1, "next", 90);
+        assert_eq!(history_titles(&edited, E1).len(), 2);
+    }
+}
+
+/// `protected_versions` keeps a version that an earlier merge filed through a later merge, which
+/// would trim it otherwise; a digest that is not in the history does nothing.
+#[test]
+fn protected_versions_are_not_trimmed_by_a_later_merge() {
+    let mut base = standard();
+    base.meta.history_max_items = Some(1);
+    let mut dest = base.clone();
+    edit(&mut dest, E1, "unseen", 15);
+    let mut source = base.clone();
+    edit(&mut source, E1, "stale 0", 20);
+    edit(&mut source, E1, "stale 1", 22);
+    let update = MergeOptions::default().unchanged_in_destination(ids(&[E1]));
+    let (m, log) = merged_with(&dest, &source, &update);
+    assert!(history_titles(&m, E1).contains(&"unseen".to_string()));
+    let owed: HashMap<EntryId, HashSet<[u8; 32]>> = log
+        .filed_destination_versions
+        .iter()
+        .map(|(id, digest)| (*id, HashSet::from([*digest])))
+        .collect();
+
+    // the file changes again before the version is written anywhere
+    let mut source2 = source.clone();
+    edit(&mut source2, E1, "stale 2", 30);
+    let (plain, _) = merged_with(&m, &source2, &MergeOptions::default());
+    assert!(
+        !history_titles(&plain, E1).contains(&"unseen".to_string()),
+        "{:?}",
+        history_titles(&plain, E1)
+    );
+    let mut protect = MergeOptions::default().protected_versions(owed.clone());
+    let (kept, _) = merged_with(&m, &source2, &protect);
+    assert!(
+        history_titles(&kept, E1).contains(&"unseen".to_string()),
+        "{:?}",
+        history_titles(&kept, E1)
+    );
+    // a digest that no version has changes nothing
+    protect =
+        MergeOptions::default().protected_versions(HashMap::from([(eid(E1), HashSet::from([[7u8; 32]]))]));
+    let (same, _) = merged_with(&m, &source2, &protect);
+    assert!(same == plain);
+}
+
+/// An entry in `ignore_entry_contents` keeps its contents and history; its place is still merged.
+#[test]
+fn ignored_entries_keep_their_contents_and_history_but_move() {
+    let base = standard();
+    let mut dest = base.clone();
+    edit(&mut dest, E1, "ours", 15);
+    let mut source = base.clone();
+    edit(&mut source, E1, "theirs", 20);
+    move_entry(&mut source, E1, G2, 25);
+    let options = MergeOptions::default().ignore_entry_contents(ids(&[E1]));
+    let (m, log) = merged_with(&dest, &source, &options);
+    assert_eq!(title(&m, E1), "ours");
+    assert_eq!(history_titles(&m, E1), ["base"]);
+    assert_eq!(entry(&m, E1).parent, gid(G2));
+    assert!(log.filed_destination_versions.is_empty());
+    assert_eq!(conflicts_in(&log), 0);
+}
+
+/// `entry_versions` and `implausible_entries`.
+#[test]
+fn entry_versions_name_the_current_version_and_the_history() {
+    let mut db = standard();
+    edit(&mut db, E1, "one", 15);
+    edit(&mut db, E1, "two", 17);
+    let versions = db.entry_versions(&ids(&[E1, 0x999]));
+    assert_eq!(versions.len(), 1);
+    let v = &versions[&eid(E1)];
+    assert_eq!(v.history.len(), 2);
+    assert!(!v.history.contains(&v.current));
+    assert!(!v.implausible);
+    assert!(db.implausible_entries().is_empty());
+    // the current version, once it is a version of the history, has the same digest
+    edit(&mut db, E1, "three", 19);
+    let later = db.entry_versions(&ids(&[E1]));
+    assert!(later[&eid(E1)].history.contains(&v.current));
+    // a time more than a day ahead
+    clocked(100, || {
+        db.entry_mut(eid(E1)).unwrap().times.last_modification = Some(at(YEAR_3000));
+    });
+    clocked(100, || {
+        assert!(db.entry_versions(&ids(&[E1]))[&eid(E1)].implausible);
+        assert_eq!(db.implausible_entries(), ids(&[E1]));
+    });
 }
 
 /// A source that is OLDER than the destination's version cannot make the destination lose it,
