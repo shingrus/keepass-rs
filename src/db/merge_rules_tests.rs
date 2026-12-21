@@ -2438,11 +2438,50 @@ fn the_loser_is_kept_when_the_count_limit_would_cut_it() {
         let (m, log) = merged(dest, source);
         assert_eq!(title(&m, E1), "pa5");
         let history = history_titles(&m, E1);
-        assert!(history.contains(&"pb".to_string()), "{history:?}");
+        assert!(history.contains(&"pb".to_string()), "{:?}", history);
         assert_eq!(history.len(), 3, "{history:?}");
         assert!(entry_events(&log, E1)
             .iter()
             .any(|e| matches!(e, MergeEventType::Conflict { .. })));
+        results.push(history);
+    }
+    assert_eq!(results[0], results[1], "the two directions agree");
+}
+
+/// A side whose current version has the contents of a version in the winner's history (it
+/// restored an old version, so only its times differ) lost nothing, and no conflict is reported,
+/// but the history version that stands for it is not trimmed by the limits either.
+#[test]
+fn a_loser_held_by_content_in_the_winners_history_is_not_trimmed() {
+    let mut base = standard();
+    base.meta.history_max_items = Some(2);
+    let mut a = base.clone();
+    let mut b = base;
+    for (secs, title) in [(2002, "pa1"), (2004, "pa2"), (2006, "pa3"), (2020, "pa4")] {
+        edit(&mut a, E1, title, secs);
+    }
+    // a's history now: pa2, pa3. b made a version of its own (bx), then took the title of a
+    // version that a has (pa2) again
+    b.meta.history_max_items = Some(5);
+    edit(&mut b, E1, "bx", 2008);
+    edit(&mut b, E1, "pa2", 2010);
+    b.meta.history_max_items = Some(2);
+    assert_eq!(history_titles(&a, E1), vec!["pa2", "pa3"]);
+    let mut results = Vec::new();
+    for (dest, source) in [(&a, &b), (&b, &a)] {
+        let (m, log) = merged(dest, source);
+        assert_eq!(title(&m, E1), "pa4");
+        let history = history_titles(&m, E1);
+        // the version of a's history that has b's contents is still there, though newer ones
+        // (b's bx) would have pushed it out
+        assert!(history.contains(&"pa2".to_string()), "{:?}", history);
+        assert!(
+            !entry_events(&log, E1)
+                .iter()
+                .any(|e| matches!(e, MergeEventType::Conflict { .. })),
+            "{:?}",
+            entry_events(&log, E1)
+        );
         results.push(history);
     }
     assert_eq!(results[0], results[1], "the two directions agree");

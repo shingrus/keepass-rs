@@ -1160,17 +1160,23 @@ fn merge_entry(dest: &mut Database, source: Entry, log: &mut MergeLog, touched: 
     // lacks later edits, and nothing is lost, so there is nothing to file
     let loser_digest = version_digest(dest, &loser);
     let loser_content = content_digest(dest, &loser);
-    let in_history = winner_history.entries.iter().any(|version| {
+    let held_as = winner_history.entries.iter().find_map(|version| {
         let content = content_digest(dest, version);
-        version_digest_with(content, version) == loser_digest
+        let digest = version_digest_with(content, version);
+        (digest == loser_digest
             || (content == loser_content
                 && version.times.expiry == loser.times.expiry
-                && version.times.expires == loser.times.expires)
+                && version.times.expires == loser.times.expires))
+            .then_some(digest)
     });
+    let in_history = held_as.is_some();
     let loser_differs = differ && !in_history;
     if differ {
-        // the limits of the history do not take away the version that lost
-        touched.protected.entry(id).or_default().push(loser_digest);
+        // the limits of the history do not take away the version that lost, nor the one of the
+        // winner's history that stands for it
+        let protected = touched.protected.entry(id).or_default();
+        protected.push(loser_digest);
+        protected.extend(held_as);
     }
     let represented = !differ || in_history;
 
