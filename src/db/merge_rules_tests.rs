@@ -2152,21 +2152,25 @@ fn put_future_times(db: &mut Database, rng: &mut Rng) {
             1 => {
                 let id = entries[rng.below(entries.len())];
                 if let Some(history) = db.entries.get_mut(&id).unwrap().history.as_mut() {
-                    if !history.entries.is_empty() {
-                        let n = rng.below(history.entries.len());
-                        history.entries[n].times.last_modification = future;
+                    // the newest version: a history stays in the order of its times
+                    if let Some(newest) = history.entries.last_mut() {
+                        newest.times.last_modification = future;
                     }
                 }
             }
             2 => {
+                // (a change of the entry: its modification time says so, in a second that no
+                // operation of the case uses)
                 let id = entries[rng.below(entries.len())];
-                db.entries.get_mut(&id).unwrap().custom_data.insert(
+                let entry = db.entries.get_mut(&id).unwrap();
+                entry.custom_data.insert(
                     "k".to_string(),
                     CustomDataItem {
                         value: Some(CustomDataValue::String("v".to_string())),
                         last_modification_time: future,
                     },
                 );
+                entry.times.last_modification = Some(at(30_001));
             }
             3 => {
                 let id = groups[rng.below(groups.len())];
@@ -2207,6 +2211,12 @@ fn options_for(
 /// Run one case of the property test: random operations on two copies of a database, then the
 /// merges. Returns the problems found, each with its kind.
 fn check_random_case(case: u64, moves: EntryMoves, mode: Mode) -> Vec<(&'static str, String)> {
+    // the clock is pinned: nothing here may depend on the wall clock moving between two merges
+    // (the times that are clamped are set to "now", and two merges a second apart would differ)
+    clocked(20_000, || check_random_case_at_a_fixed_time(case, moves, mode))
+}
+
+fn check_random_case_at_a_fixed_time(case: u64, moves: EntryMoves, mode: Mode) -> Vec<(&'static str, String)> {
     let mut problems: Vec<(&'static str, String)> = Vec::new();
     let mut rng = Rng(case.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678);
     let base = property_base();
@@ -2304,32 +2314,68 @@ fn check_random_case(case: u64, moves: EntryMoves, mode: Mode) -> Vec<(&'static 
         }
     }
 
-    // a conflict is only where both sides changed the entry (when the base is known)
+    // When the base is known: no conflict is reported for an entry whose loser side did not
+    // change it since the base and whose winner is strictly newer by time.
     if mode.base_aware {
-        let (changed_a, changed_b) = (
-            a.entries
-                .keys()
-                .filter(|id| !unchanged_since(&a, &base_digests).contains(id))
-                .copied()
-                .collect::<HashSet<_>>(),
-            b.entries
-                .keys()
-                .filter(|id| !unchanged_since(&b, &base_digests).contains(id))
-                .copied()
-                .collect::<HashSet<_>>(),
+        let (unchanged_a, unchanged_b) = (
+            unchanged_since(&a, &base_digests),
+            unchanged_since(&b, &base_digests),
         );
-        for (name, log) in [("A.merge(B)", &log_ab), ("B.merge(A)", &log_ba)] {
+        for (name, log, dest, source, unchanged_dest, unchanged_source) in [
+            ("A.merge(B)", &log_ab, &a, &b, &unchanged_a, &unchanged_b),
+            ("B.merge(A)", &log_ba, &b, &a, &unchanged_b, &unchanged_a),
+        ] {
             for event in &log.events {
                 if let (MergeEventTarget::Entry(id), MergeEventType::Conflict { .. }) =
                     (&event.target, &event.event_type)
                 {
-                    if !(changed_a.contains(id) && changed_b.contains(id)) {
+                    let (here, there) = (
+                        dest.entries.get(id).and_then(|e| e.times.last_modification),
+                        source.entries.get(id).and_then(|e| e.times.last_modification),
+                    );
+                    let loser_unchanged = if there > here {
+                        unchanged_dest.contains(id)
+                    } else {
+                        unchanged_source.contains(id)
+                    };
+                    if loser_unchanged && there != here {
                         report(
                             "conflict",
-                            format!("{}: a conflict for {} that only one side changed", name, id),
+                            format!(
+                                "{}: a conflict for {}, whose loser side did not change it and whose winner is newer",
+                                name, id
+                            ),
                         );
                     }
                 }
+            }
+        }
+    }
+
+    // A copy of the file that is OLDER than what this side has (the base itself: a stale device, a
+    // restored backup) cannot roll anything back: every entry that this side has keeps its state,
+    // and merging the copy twice is the same as once.
+    if mode.base_aware {
+        let older = property_base();
+        for (name, side) in [("A", &a), ("B", &b)] {
+            let options = options_for(mode, &base_digests, side, &older);
+            let mut kept = side.clone();
+            kept.merge_with(&older, &options).unwrap();
+            for (id, digest) in side.current_state_digests() {
+                if kept.current_state_digests().get(&id) != Some(&digest) {
+                    report(
+                        "rollback",
+                        format!("{} lost the state of {} to an older copy", name, id),
+                    );
+                }
+            }
+            let mut again = kept.clone();
+            let second = again.merge_with(&older, &options).unwrap();
+            if again != kept || !second.events.is_empty() {
+                report(
+                    "twice",
+                    format!("{}: merging the older copy twice changed it", name),
+                );
             }
         }
     }
@@ -3058,21 +3104,22 @@ fn a_big_attachment_shared_by_all_versions_is_hashed_once() {
 
 // ---- the version both sides started from ---------------------------------------------------------
 
-/// A destination that did not change an entry since the common version takes the source's version
-/// whatever the times say: it is no conflict, nothing is filed or protected (a history limit of 0
-/// leaves no history), and the event is an update. Without the option the same merge is a
-/// conflict, the old version being filed and kept over the limit.
+/// The times decide who wins; what the caller knows of the version both started from decides only
+/// how the loser is treated. A destination that did not change the entry since, and a source that
+/// is newer: the ordinary "the other program edited it" case. No conflict, the event is an update,
+/// and the destination's old version is in the history like any edit would put it, and not
+/// protected: the limit applies to it at once (a limit of 0 leaves nothing; any other keeps it).
 #[test]
-fn an_entry_the_destination_did_not_change_takes_the_sources_version() {
-    let mut base = standard();
-    base.meta.history_max_items = Some(0);
-    for edited_at in [20, 5] {
+fn a_newer_source_updates_an_entry_the_destination_did_not_change_without_a_conflict() {
+    for (limit, kept) in [(0, vec![]), (10, vec!["base"])] {
+        let mut base = standard();
+        base.meta.history_max_items = Some(limit);
         let mut source = base.clone();
-        edit(&mut source, E1, "edited elsewhere", edited_at);
+        edit(&mut source, E1, "edited elsewhere", 20);
         let options = MergeOptions::default().unchanged_in_destination(ids(&[E1]));
         let (m, log) = merged_with(&base, &source, &options);
-        assert_eq!(title(&m, E1), "edited elsewhere", "edited at {}", edited_at);
-        assert_eq!(history_titles(&m, E1), Vec::<String>::new());
+        assert_eq!(title(&m, E1), "edited elsewhere");
+        assert_eq!(history_titles(&m, E1), kept, "limit {}", limit);
         assert_eq!(conflicts_in(&log), 0);
         assert!(matches!(
             entry_events(&log, E1).as_slice(),
@@ -3080,7 +3127,9 @@ fn an_entry_the_destination_did_not_change_takes_the_sources_version() {
         ));
         assert_stable_with(&m, &source, &options);
     }
-    // without the option: a conflict whose loser is kept over the limit
+    // without the option: a conflict whose loser is kept over the limit of 0
+    let mut base = standard();
+    base.meta.history_max_items = Some(0);
     let mut source = base.clone();
     edit(&mut source, E1, "edited elsewhere", 20);
     let (m, log) = merged(&base, &source);
@@ -3088,26 +3137,89 @@ fn an_entry_the_destination_did_not_change_takes_the_sources_version() {
     assert_eq!(history_titles(&m, E1), ["base"]);
 }
 
-/// The same the other way round: a source that did not change the entry has nothing to take
-/// from, and the destination's version stays, with no conflict and no version filed.
+/// A source that is OLDER than the destination's version cannot make the destination lose it,
+/// whatever the base says: the destination's version stays. If the source's version is one that
+/// the destination's history holds (a copy from before the destination's edit: a stale device, a
+/// restored backup) nothing is filed and nothing is reported.
 #[test]
-fn an_entry_the_source_did_not_change_leaves_the_destinations_version() {
+fn an_older_source_does_not_roll_back_the_destination() {
+    let base = standard();
+    let mut dest = base.clone();
+    edit(&mut dest, E1, "saved", 20);
+    // the file is the base again: older, and in the destination's history
+    let options = MergeOptions::default().unchanged_in_destination(ids(&[E1]));
+    let (m, log) = merged_with(&dest, &base, &options);
+    assert_eq!(title(&m, E1), "saved");
+    assert_eq!(history_titles(&m, E1), ["base"]);
+    assert_eq!(conflicts_in(&log), 0);
+    assert!(entry_events(&log, E1).is_empty(), "{:?}", entry_events(&log, E1));
+    assert_stable_with(&m, &base, &options);
+    // the same, when the source says it did not change the entry since the base (it is the base)
+    let options = MergeOptions::default().unchanged_in_source(ids(&[E1]));
+    let (m, log) = merged_with(&dest, &base, &options);
+    assert_eq!(title(&m, E1), "saved");
+    assert_eq!(conflicts_in(&log), 0);
+
+    // an edit made on a stale device, with an older time than the destination's: a real edit and
+    // not a rollback, which cannot be told apart: it loses by time, is filed and reported
+    let mut stale = base.clone();
+    edit(&mut stale, E1, "stale edit", 15);
+    let (m, log) = merged_with(
+        &dest,
+        &stale,
+        &MergeOptions::default().unchanged_in_destination(ids(&[E1])),
+    );
+    assert_eq!(title(&m, E1), "saved");
+    assert_eq!(history_titles(&m, E1), ["base", "stale edit"]);
+    assert_eq!(conflicts_in(&log), 1);
+}
+
+/// A stale device edits the same entry LATER than the destination did (the destination has not
+/// changed it since it saved): the stale edit wins by time, the destination's saved version is in
+/// the history, not protected, and no conflict is reported.
+#[test]
+fn a_stale_edit_of_the_same_entry_leaves_the_other_version_in_the_history() {
+    let base = standard();
+    let mut dest = base.clone();
+    edit(&mut dest, E1, "saved", 20);
+    let mut stale = base.clone();
+    edit(&mut stale, E1, "stale edit", 30);
+    // the destination's base is its saved state; the file is based on the older one
+    let options = MergeOptions::default().unchanged_in_destination(ids(&[E1]));
+    let (m, log) = merged_with(&dest, &stale, &options);
+    assert_eq!(title(&m, E1), "stale edit");
+    assert_eq!(history_titles(&m, E1), ["base", "saved"]);
+    assert_eq!(conflicts_in(&log), 0);
+    assert!(matches!(
+        entry_events(&log, E1).as_slice(),
+        [MergeEventType::Updated]
+    ));
+    assert_stable_with(&m, &stale, &options);
+    // with a limit of 0 nothing is kept
+    let mut dest0 = dest.clone();
+    dest0.meta.history_max_items = Some(0);
+    let (m, _) = merged_with(&dest0, &stale, &options);
+    assert_eq!(title(&m, E1), "stale edit");
+    assert_eq!(history_titles(&m, E1), Vec::<String>::new());
+}
+
+/// The same the other way round: the source did not change the entry since the base and the
+/// destination's version is newer: the destination's stays, nothing is reported, and the version
+/// of the source is in the history only if the destination's history lacks it (it does not).
+#[test]
+fn a_source_that_did_not_change_an_older_entry_leaves_the_destinations_version() {
     let mut base = standard();
     base.meta.history_max_items = Some(0);
-    for edited_at in [20, 5] {
-        let mut dest = base.clone();
-        edit(&mut dest, E1, "edited here", edited_at);
-        let options = MergeOptions::default().unchanged_in_source(ids(&[E1]));
-        let (m, log) = merged_with(&dest, &base, &options);
-        assert_eq!(title(&m, E1), "edited here", "edited at {}", edited_at);
-        assert_eq!(history_titles(&m, E1), Vec::<String>::new());
-        assert_eq!(conflicts_in(&log), 0);
-        assert!(entry_events(&log, E1).is_empty(), "{:?}", entry_events(&log, E1));
-        assert_stable_with(&m, &base, &options);
-    }
-    // without the option: a conflict
     let mut dest = base.clone();
     edit(&mut dest, E1, "edited here", 20);
+    let options = MergeOptions::default().unchanged_in_source(ids(&[E1]));
+    let (m, log) = merged_with(&dest, &base, &options);
+    assert_eq!(title(&m, E1), "edited here");
+    assert_eq!(history_titles(&m, E1), Vec::<String>::new());
+    assert_eq!(conflicts_in(&log), 0);
+    assert!(entry_events(&log, E1).is_empty(), "{:?}", entry_events(&log, E1));
+    assert_stable_with(&m, &base, &options);
+    // without the option: a conflict
     let (_, log) = merged(&dest, &base);
     assert_eq!(conflicts_in(&log), 1);
 }
@@ -3129,66 +3241,87 @@ fn an_entry_both_sides_changed_is_a_conflict_whose_loser_is_kept() {
     assert_eq!(conflicts_in(&log), 1);
 }
 
-/// A deletion on the source's side of an entry the destination did not change wins whatever the
-/// times say; so does the destination's of an entry the source did not change. Without the
-/// options an entry changed after the deletion time stays; an entry the other side changed
-/// stays either way.
+/// Deletions are decided by the times alone, in both directions, whatever the caller knows of the
+/// version both started from: a deletion older than the last touch of the entry (an edit, or a
+/// move: an entry that was only moved here after the other side deleted it stays) does not delete
+/// it; one at or after it does.
 #[test]
-fn a_deletion_of_an_entry_that_was_not_changed_wins_whatever_the_times_say() {
+fn a_deletion_is_decided_by_the_times_whatever_the_options_say() {
     let base = standard();
-    // the source deleted the entry at a time before its last change (a clock that is behind)
-    let mut source = base.clone();
-    source.entry_mut(eid(E1)).unwrap().remove();
-    source.deleted_objects.insert(eid(E1).uuid(), Some(at(5)));
-    let (m, _) = merged(&base, &source);
-    assert!(m.entries.contains_key(&eid(E1)), "the rule of times keeps it");
-    let options = MergeOptions::default().unchanged_in_destination(ids(&[E1]));
-    let (m, log) = merged_with(&base, &source, &options);
-    assert!(!m.entries.contains_key(&eid(E1)));
-    assert!(matches!(
-        entry_events(&log, E1).as_slice(),
-        [MergeEventType::Deleted]
-    ));
-    assert_eq!(m.deleted_objects.get(&eid(E1).uuid()), Some(&Some(at(5))));
-
-    // the destination deleted it, the source did not change it
-    let mut dest = base.clone();
-    dest.entry_mut(eid(E1)).unwrap().remove();
-    dest.deleted_objects.insert(eid(E1).uuid(), Some(at(5)));
-    let (m, _) = merged(&dest, &base);
-    assert!(m.entries.contains_key(&eid(E1)), "the rule of times keeps it");
-    let options = MergeOptions::default().unchanged_in_source(ids(&[E1]));
-    let (m, _) = merged_with(&dest, &base, &options);
-    assert!(!m.entries.contains_key(&eid(E1)));
-
-    // an entry the other side changed is not deleted by being named unchanged on the wrong side
-    let mut changed = base.clone();
-    edit(&mut changed, E1, "changed", 30);
-    let options = MergeOptions::default().unchanged_in_destination(ids(&[E1]));
+    let both = |n: u128| {
+        MergeOptions::default()
+            .unchanged_in_destination(ids(&[n]))
+            .unchanged_in_source(ids(&[n]))
+    };
+    for (deleted_at, goes) in [(5, false), (10, true), (15, true)] {
+        // the source deleted the entry
+        let mut source = base.clone();
+        source.entry_mut(eid(E1)).unwrap().remove();
+        source
+            .deleted_objects
+            .insert(eid(E1).uuid(), Some(at(deleted_at)));
+        for options in [MergeOptions::default(), both(E1)] {
+            let (m, _) = merged_with(&base, &source, &options);
+            assert_eq!(
+                !m.entries.contains_key(&eid(E1)),
+                goes,
+                "deleted at {}",
+                deleted_at
+            );
+        }
+        // the destination deleted it
+        let mut dest = base.clone();
+        dest.entry_mut(eid(E1)).unwrap().remove();
+        dest.deleted_objects.insert(eid(E1).uuid(), Some(at(deleted_at)));
+        for options in [MergeOptions::default(), both(E1)] {
+            let (m, _) = merged_with(&dest, &base, &options);
+            assert_eq!(
+                !m.entries.contains_key(&eid(E1)),
+                goes,
+                "deleted at {}",
+                deleted_at
+            );
+        }
+    }
+    // an entry that was only moved here, after the other side's deletion, stays
+    let mut moved = base.clone();
+    move_entry(&mut moved, E1, G2, 40);
     let mut deleted = base.clone();
     deleted.entry_mut(eid(E1)).unwrap().remove();
     deleted.deleted_objects.insert(eid(E1).uuid(), Some(at(20)));
-    let (m, _) = merged_with(&changed, &deleted, &MergeOptions::default());
-    assert!(m.entries.contains_key(&eid(E1)), "changed after the deletion");
-    let _ = options;
+    let options = MergeOptions::default().unchanged_in_destination(ids(&[E1]));
+    let (m, _) = merged_with(&moved, &deleted, &options);
+    assert!(m.entries.contains_key(&eid(E1)));
+    assert_eq!(entry(&m, E1).parent, gid(G2));
 }
 
-/// An entry that the destination moved and did not edit takes the source's edit, and keeps its
-/// place, which the newer move decides: a move changes no state.
+/// An entry that the destination moved and did not edit, against the source's edit that is older
+/// than the move (a move bumps the modification time): by time the destination's version is the
+/// entry and the edit is the loser, which cannot be told from a stale device's real edit, so it is
+/// filed and reported as a conflict; the place is the newer move's. With the edit newer than the
+/// move, the edit is the entry (an update, no conflict) and the place is still the move's.
 #[test]
-fn an_entry_that_was_only_moved_takes_the_others_edit_and_keeps_its_place() {
+fn an_entry_that_was_only_moved_is_decided_by_time_and_keeps_its_place() {
     let mut base = standard();
-    base.meta.history_max_items = Some(0);
+    base.meta.history_max_items = Some(10);
     let mut dest = base.clone();
     move_entry(&mut dest, E1, G2, 40);
-    let mut source = base.clone();
-    edit(&mut source, E1, "edited", 20);
+    // (a program that bumps the modification time with a move, as KeePassXC does)
+    dest.entries.get_mut(&eid(E1)).unwrap().times.last_modification = Some(at(40));
     let options = MergeOptions::default().unchanged_in_destination(ids(&[E1]));
-    let (m, log) = merged_with(&dest, &source, &options);
+    let mut older = base.clone();
+    edit(&mut older, E1, "edited", 20);
+    let (m, log) = merged_with(&dest, &older, &options);
+    assert_eq!(title(&m, E1), "base");
+    assert_eq!(entry(&m, E1).parent, gid(G2));
+    assert_eq!(history_titles(&m, E1), ["base", "edited"]);
+    assert_eq!(conflicts_in(&log), 1);
+    let mut newer = base.clone();
+    edit(&mut newer, E1, "edited", 50);
+    let (m, log) = merged_with(&dest, &newer, &options);
     assert_eq!(title(&m, E1), "edited");
     assert_eq!(entry(&m, E1).parent, gid(G2));
     assert_eq!(conflicts_in(&log), 0);
-    assert_eq!(history_titles(&m, E1), Vec::<String>::new());
 }
 
 /// The digests of the states of two databases say which entries one has not changed since the
@@ -3311,4 +3444,71 @@ fn settings_with_an_unknown_time_on_one_side() {
     assert_eq!(m.meta.history_max_items, Some(9));
     let (m, _) = merged_with(&also_unknown, &unknown, &MergeOptions::default());
     assert_eq!(m.meta.history_max_items, Some(7));
+}
+
+/// A group whose time is in the future and whose contents are the destination's: nothing is copied
+/// and nothing is reported, however often the same file is merged (the time was set to now, and
+/// "now" moves). If the contents differ the group is updated once.
+#[test]
+fn a_group_with_a_far_future_time_is_updated_once_and_not_by_every_merge() {
+    let base = standard();
+    let mut source = base.clone();
+    {
+        let group = source.groups.get_mut(&gid(G2)).unwrap();
+        group.notes = Some("theirs".to_string());
+        group.times.last_modification = Some(at(YEAR_3000));
+    }
+    let mut m = base.clone();
+    let log = clocked(1000, || m.merge(&source).unwrap());
+    assert!(log
+        .events
+        .iter()
+        .any(|e| matches!(e.target, MergeEventTarget::Group(g) if g == gid(G2))));
+    assert_eq!(m.groups[&gid(G2)].notes.as_deref(), Some("theirs"));
+    for now in [1001, 1002, 5000] {
+        let before = m.clone();
+        let log = clocked(now, || m.merge(&source).unwrap());
+        assert!(log.events.is_empty(), "at {}: {:?}", now, log.events);
+        assert!(m == before, "the group was changed at {}", now);
+    }
+    // the same for a newer group that does not differ, without any future time: the time is
+    // raised and nothing is reported
+    let mut source = base.clone();
+    source.groups.get_mut(&gid(G2)).unwrap().times.last_modification = Some(at(500));
+    let mut m = base.clone();
+    let log = clocked(1000, || m.merge(&source).unwrap());
+    assert!(log.events.is_empty(), "{:?}", log.events);
+    assert_eq!(m.groups[&gid(G2)].times.last_modification, Some(at(500)));
+}
+
+/// A time in the future that the destination holds just so, for the same thing, is not counted and
+/// not clamped: a merge of an identical copy, or of a file another program saved without touching
+/// it, is empty and changes nothing, whatever the dates are.
+#[test]
+fn future_times_the_destination_holds_identically_are_not_counted() {
+    let mut base = standard();
+    let far = Some(at(YEAR_3000));
+    base.entries.get_mut(&eid(E1)).unwrap().times.last_modification = far;
+    base.entries.get_mut(&eid(E1)).unwrap().times.location_changed = far;
+    base.groups.get_mut(&gid(G2)).unwrap().times.last_modification = far;
+    base.deleted_objects.insert(Uuid::from_u128(0x99), far);
+    base.meta.database_name_changed = far;
+    base.meta.custom_data.insert(
+        "k".to_string(),
+        CustomDataItem {
+            value: Some(CustomDataValue::String("v".to_string())),
+            last_modification_time: far,
+        },
+    );
+    let mut m = base.clone();
+    let log = clocked(1000, || m.merge(&base.clone()).unwrap());
+    assert_eq!(log.clamped_times, 0);
+    assert!(log.warnings.is_empty(), "{:?}", log.warnings);
+    assert!(log.events.is_empty());
+    assert!(m == base);
+    // a time that is not the destination's is still counted
+    let mut source = base.clone();
+    source.entries.get_mut(&eid(E1)).unwrap().times.last_modification = Some(at(YEAR_3000 + 1));
+    let log = clocked(1000, || m.merge(&source).unwrap());
+    assert_eq!(log.clamped_times, 1);
 }

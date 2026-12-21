@@ -142,18 +142,31 @@ pub struct MergeOptions {
     /// the two databases (the version both started from), which the caller knows because it
     /// keeps what it read or wrote last (see [`Database::current_state_digests`]: what counts as
     /// a change is a change of the contents or of the expiry, not of the times, the place or the
-    /// history). For such an entry nothing is the destination's own to
-    /// keep: when the source's current version differs, it simply becomes the entry, whatever
-    /// the times say; the old version is **not** filed as the loser of a conflict (it is in the
-    /// history if the source's history holds it, as for any edit), no conflict is reported, the
-    /// event is an update, and the history limits apply to it as ever. A deletion in the source
-    /// wins for such an entry whatever the times are.
+    /// history).
+    ///
+    /// **This never decides which version is the entry**: that is always decided by the times
+    /// (the newer modification time wins; with equal times and different contents the
+    /// destination's stays). It decides only how the *loser* is treated, and only in one case:
+    /// the source's version is strictly newer and differs, and the destination did not change the
+    /// entry since the ancestor. That is the ordinary case of another program having edited the
+    /// entry: it is no conflict, the event is an update, the destination's old version is put in
+    /// the history like an ordinary edit puts it (unless the winner's history holds it), and it
+    /// is not protected from the history limits (with a limit of 0 versions it is not kept). In
+    /// every other case the options change nothing.
+    ///
+    /// Deletions ignore the options: they are decided by the times alone.
     pub unchanged_in_destination: HashSet<EntryId>,
 
-    /// Entries of the source that are known to be unchanged since the common ancestor: the
-    /// same, the other way round. When the destination's current version differs, it stays, the
-    /// source's version is not filed as a loser, and no conflict is reported. A deletion in the
-    /// destination wins for such an entry whatever the times are.
+    /// Entries of the source that are known to be unchanged since the common ancestor. It is the
+    /// same, seen from the source: when the destination's version is strictly newer and differs
+    /// and the source did not change the entry since the ancestor, the destination's version
+    /// stays, the source's is not filed as the loser of a conflict (it is in the history only if
+    /// the destination's history lacks it and is not protected from the limits), and no conflict
+    /// is reported. This is what keeps the two directions of a merge agreeing when the options
+    /// are given on both sides: the loser is the destination's version in one direction and the
+    /// source's in the other. A source that is OLDER than the destination's version, say a stale
+    /// copy, a restored backup, a sync conflict resolved the wrong way round, can never take an
+    /// entry from the destination, whatever the options say.
     pub unchanged_in_source: HashSet<EntryId>,
 }
 
@@ -196,6 +209,11 @@ struct Touched {
     created: HashSet<EntryId>,
     /// The digests of the data of attachments, made once.
     digests: Digests,
+    /// The entries and groups of the source whose modification time was in the future and was set
+    /// to now: that time is not the source's, so a merge does not take it over when the contents
+    /// are the same (or the destination would be "updated" by every merge).
+    clamped_entries: HashSet<EntryId>,
+    clamped_groups: HashSet<GroupId>,
 }
 
 impl Touched {
@@ -228,21 +246,30 @@ impl Database {
     ///   modification times and different content the destination's version stays and the
     ///   source's is filed. The merge works per entry, not per field.
     ///
-    ///   **Only if the caller does not know the version both sides started from.** A caller that
-    ///   keeps the state of every entry in the file it read or wrote last can name the entries
-    ///   that a side has not changed since ([`MergeOptions::unchanged_in_destination`] and
-    ///   [`MergeOptions::unchanged_in_source`], [`Database::current_state_digests`]). An entry
-    ///   that one side changed and the other did not is no conflict: the side that changed it
-    ///   wins, whatever the times say, nothing is filed or protected, and the event is an
-    ///   update (or none when the destination's stays). A conflict, and a loser that is filed
-    ///   and not trimmed by the merge, is then an entry that both sides changed.
+    ///   **What the caller knows of the version both sides started from changes only how the
+    ///   loser is treated, never who wins.** A caller that keeps the state of every entry in
+    ///   the file it read or wrote last can name the entries that a side has not changed since
+    ///   ([`MergeOptions::unchanged_in_destination`] and [`MergeOptions::unchanged_in_source`],
+    ///   [`Database::current_state_digests`]). When the winner is strictly newer and the loser's
+    ///   side did not change the entry since, that is the ordinary case of another program
+    ///   having edited it: no conflict is reported, the event is an update, the loser's version
+    ///   is put in the history like an ordinary edit puts it (unless the winner's history holds
+    ///   it) and is **not** protected from the limits, so with a history limit of 0 it is not
+    ///   kept. In every other case the rules above apply, as they do without the options: a
+    ///   conflict, with a protected loser. In particular a file that is **older** than what the
+    ///   destination holds (a stale device, a restored backup, a sync conflict resolved the wrong
+    ///   way round) cannot roll an entry back, whatever is known of the base: the newer version
+    ///   stays, and the older one is only filed (as a conflict) if the history does not hold it
+    ///   already.
     ///
     ///   A version of the other side that the winner's history already holds is no conflict (that
     ///   side just did not get the later edits): it is an [`MergeEventType::Updated`] when the
     ///   source's version replaces ours, and no event at all when ours stays.
     /// * **Objects on one side only** are kept, unless the other side's records of deleted objects
     ///   hold the object, with a deletion time not earlier than the object's last modification
-    ///   and location change: then it is deleted. An object changed after its deletion survives.
+    ///   and location change: then it is deleted. An object changed or moved after its deletion
+    ///   survives. Deletions are decided by these times alone, in both directions; what the
+    ///   caller knows of the base plays no part.
     ///   A group is deleted only when nothing is left in it. A group that a surviving object
     ///   needs, because it is in it, is brought back; but a group that was brought back only as
     ///   the place of something that, in the end, is not there (a move undone in a cycle) goes
@@ -255,7 +282,9 @@ impl Database {
     ///   side it came from). The order within a group is the destination's, followed by what is
     ///   new from the source, in the source's order.
     /// * **Groups** take name, notes, icon, tags and settings from the side with the newer last
-    ///   modification time (the destination's when equal).
+    ///   modification time (the destination's when equal). A newer group that does not differ in
+    ///   any of these copies nothing and reports nothing; only its time is raised (to now, for a
+    ///   time in the future), so that merging the same file again is no change.
     /// * **Metadata** values with their own "changed" time (name, description, default user
     ///   name, recycle bin, entry templates group) are taken from the source when that is newer;
     ///   custom data items are merged by key, by their own modification time where they have
@@ -270,15 +299,17 @@ impl Database {
     ///   wants the source's configuration copies `config` itself. Which group was last selected
     ///   and the like are cleared if the group is gone. Custom icons are united; one that an
     ///   entry, a version or a group uses is not deleted.
-    /// * **Times in the future.** A time of the source that decides a winner and is later than 24
-    ///   hours from now (the modification and location times of the current entries and groups,
-    ///   deletion records the destination does not have just so, the times of the metadata and
-    ///   of its custom data, of custom icons) is taken as now, written clamped, counted in
-    ///   [`MergeLog::clamped_times`] and warned about: a file cannot win every comparison for
-    ///   ever by a date in the year 3000. The times of history versions and of the custom data
-    ///   of entries and groups are never changed: they are what makes a version the same version,
-    ///   and merging a database with an identical copy of itself changes nothing. The
-    ///   destination's own times are not touched.
+    /// * **Times in the future.** A time of the source that is later than 24 hours from now (the
+    ///   modification and location times of the current entries and groups, deletion records, the
+    ///   times of the metadata and of its custom data, of custom icons) is taken as now, written
+    ///   clamped, counted in [`MergeLog::clamped_times`] and warned about: a file cannot win
+    ///   every comparison for ever by a date in the year 3000. A time that the destination holds
+    ///   identically for the same object (the entry, group, deletion record, icon or setting) is
+    ///   neither counted nor clamped, so merging an identical copy, or a file re-saved without a
+    ///   change, gives an empty log whatever the dates are. A version that took a clamped time
+    ///   does not win by it alone: if nothing differs, nothing is copied. The times of history
+    ///   versions and of the custom data of entries and groups are never changed: they are what
+    ///   makes a version the same version. The destination's own times are not touched.
     /// * **Attachments** are matched by their content: every version of every entry keeps exactly
     ///   the data it had, with its protection flag, and the pool of the result holds no item that
     ///   nothing refers to.
@@ -328,9 +359,12 @@ impl Database {
         // win every comparison) is taken as now
         let now = Times::now();
         let clamped_source;
+        let (mut clamped_entries, mut clamped_groups) = (HashSet::new(), HashSet::new());
         let other = match clamp_future_times(self, other, now, &mut log) {
             Some(clamped) => {
-                clamped_source = clamped;
+                clamped_source = clamped.db;
+                clamped_entries = clamped.entries;
+                clamped_groups = clamped.groups;
                 &clamped_source
             }
             None => other,
@@ -341,7 +375,11 @@ impl Database {
         // still uses.
         self.rebuild_attachment_refs();
 
-        let mut touched = Touched::default();
+        let mut touched = Touched {
+            clamped_entries,
+            clamped_groups,
+            ..Touched::default()
+        };
         merge_icons(self, other, &mut log)?;
         merge_tree(self, other, options, &mut log, &mut touched);
         merge_meta(self, other, options, &mut log);
@@ -354,8 +392,8 @@ impl Database {
 
         // As for any edit, apply the history limits to what was changed. A version that this
         // merge filed because it lost against the other side's is not removed by them: if the
-        // limit leaves no room, the history is one version longer than allowed, until the next
-        // ordinary edit of the entry applies the limits.
+        // limit leaves no room, the history is over the limit until a later merge or edit of
+        // the entry applies the limits to it.
         let mut seen = HashSet::new();
         for id in std::mem::take(&mut touched.ids) {
             if !seen.insert(id) {
@@ -435,105 +473,164 @@ impl Database {
 /// A time that is later than this long from now is not believed.
 const FUTURE_LIMIT_HOURS: i64 = 24;
 
-/// Every time of a database that decides a winner in a merge, for [clamp_future_times]: the
-/// modification and location change times of the current entries and groups, the times of the
-/// records of deleted objects, of the metadata, of custom icons and of the custom data items of
-/// the metadata. **Not the times of history versions and of the custom data items of entries and
-/// groups**: they are part of what makes two versions the same version, and a merge of a database
-/// with an identical copy of itself must not change them. (The expiry, creation and access times
-/// are never compared, and an expiry in the future is what it is for.)
-fn count_future_times(db: &Database, dest: &Database, limit: NaiveDateTime) -> usize {
-    let late = |time: &Option<NaiveDateTime>| usize::from(time.is_some_and(|time| time > limit));
-    let mut count = 0;
-    for entry in db.entries.values() {
-        count += late(&entry.times.last_modification) + late(&entry.times.location_changed);
+/// What `visit_times` calls for each time: the time, the destination's time for the same object, and what it belongs to.
+type TimeVisitor<'a> = dyn FnMut(&mut Option<NaiveDateTime>, Option<NaiveDateTime>, Subject) + 'a;
+
+/// The times of the source that [clamp_future_times] looks at and may set: each with the time that
+/// the destination has for the same thing (`None` if it has none), because a time that the
+/// destination holds just so is the same time, not one to doubt. They are the modification and
+/// location change times of the current entries and groups, the times of the records of deleted
+/// objects, of the metadata, of custom icons and of the custom data items of the metadata. **Not
+/// the times of history versions and of the custom data items of entries and groups**: they are
+/// part of what makes two versions the same version, and a merge of a database with an identical
+/// copy of itself must not change them. (The expiry, creation and access times are never
+/// compared, and an expiry in the future is what it is for.)
+fn visit_times(db: &mut Database, dest: &Database, f: &mut TimeVisitor<'_>) {
+    for (id, entry) in db.entries.iter_mut() {
+        let there = dest.entries.get(id).map(|e| &e.times);
+        f(
+            &mut entry.times.last_modification,
+            there.and_then(|t| t.last_modification),
+            Subject::Entry(*id),
+        );
+        f(
+            &mut entry.times.location_changed,
+            there.and_then(|t| t.location_changed),
+            Subject::Other,
+        );
     }
-    for group in db.groups.values() {
-        count += late(&group.times.last_modification) + late(&group.times.location_changed);
+    for (id, group) in db.groups.iter_mut() {
+        let there = dest.groups.get(id).map(|g| &g.times);
+        f(
+            &mut group.times.last_modification,
+            there.and_then(|t| t.last_modification),
+            Subject::Group(*id),
+        );
+        f(
+            &mut group.times.location_changed,
+            there.and_then(|t| t.location_changed),
+            Subject::Other,
+        );
     }
-    // (a record that the destination has just so is the same record, not a time to doubt)
-    count += db
-        .deleted_objects
-        .iter()
-        .filter(|(uuid, time)| dest.deleted_objects.get(uuid) != Some(time))
-        .map(|(_, time)| late(time))
-        .sum::<usize>();
-    count += db
-        .custom_icons
-        .values()
-        .map(|icon| late(&icon.last_modification_time))
-        .sum::<usize>();
-    let meta = &db.meta;
-    for time in [
-        &meta.database_name_changed,
-        &meta.database_description_changed,
-        &meta.default_username_changed,
-        &meta.master_key_changed,
-        &meta.recyclebin_changed,
-        &meta.entry_templates_group_changed,
-        &meta.settings_changed,
+    for (uuid, time) in db.deleted_objects.iter_mut() {
+        f(
+            time,
+            dest.deleted_objects.get(uuid).copied().flatten(),
+            Subject::Other,
+        );
+    }
+    for (id, icon) in db.custom_icons.iter_mut() {
+        let there = dest.custom_icons.get(id).and_then(|i| i.last_modification_time);
+        f(&mut icon.last_modification_time, there, Subject::Other);
+    }
+    let there = &dest.meta;
+    let meta = &mut db.meta;
+    for (time, there) in [
+        (&mut meta.database_name_changed, there.database_name_changed),
+        (
+            &mut meta.database_description_changed,
+            there.database_description_changed,
+        ),
+        (&mut meta.default_username_changed, there.default_username_changed),
+        (&mut meta.master_key_changed, there.master_key_changed),
+        (&mut meta.recyclebin_changed, there.recyclebin_changed),
+        (
+            &mut meta.entry_templates_group_changed,
+            there.entry_templates_group_changed,
+        ),
+        (&mut meta.settings_changed, there.settings_changed),
     ] {
-        count += late(time);
+        f(time, there, Subject::Other);
     }
-    count += meta
-        .custom_data
-        .values()
-        .map(|item| late(&item.last_modification_time))
-        .sum::<usize>();
-    count
+    for (key, item) in meta.custom_data.iter_mut() {
+        let there = there.custom_data.get(key).and_then(|i| i.last_modification_time);
+        f(&mut item.last_modification_time, there, Subject::Other);
+    }
 }
 
-/// The same times as [count_future_times], set to `now` where they are later than `limit`.
-fn set_future_times(db: &mut Database, dest: &Database, limit: NaiveDateTime, now: NaiveDateTime) {
-    let fix = |time: &mut Option<NaiveDateTime>| {
-        if time.is_some_and(|t| t > limit) {
-            *time = Some(now);
-        }
-    };
-    for entry in db.entries.values_mut() {
-        fix(&mut entry.times.last_modification);
-        fix(&mut entry.times.location_changed);
-    }
-    for group in db.groups.values_mut() {
-        fix(&mut group.times.last_modification);
-        fix(&mut group.times.location_changed);
-    }
-    db.deleted_objects
-        .iter_mut()
-        .filter(|(uuid, time)| dest.deleted_objects.get(uuid) != Some(time))
-        .for_each(|(_, time)| fix(time));
-    db.custom_icons
-        .values_mut()
-        .for_each(|icon| fix(&mut icon.last_modification_time));
-    let meta = &mut db.meta;
-    for time in [
-        &mut meta.database_name_changed,
-        &mut meta.database_description_changed,
-        &mut meta.default_username_changed,
-        &mut meta.master_key_changed,
-        &mut meta.recyclebin_changed,
-        &mut meta.entry_templates_group_changed,
-        &mut meta.settings_changed,
-    ] {
-        fix(time);
-    }
-    meta.custom_data
-        .values_mut()
-        .for_each(|item| fix(&mut item.last_modification_time));
+/// Whether any of the times that [visit_times] visits is later than `limit` (without a copy).
+fn any_time_after(db: &Database, limit: NaiveDateTime) -> bool {
+    let late = |time: Option<NaiveDateTime>| time.is_some_and(|time| time > limit);
+    let meta = &db.meta;
+    db.entries
+        .values()
+        .any(|e| late(e.times.last_modification) || late(e.times.location_changed))
+        || db
+            .groups
+            .values()
+            .any(|g| late(g.times.last_modification) || late(g.times.location_changed))
+        || db.deleted_objects.values().any(|t| late(*t))
+        || db.custom_icons.values().any(|i| late(i.last_modification_time))
+        || [
+            &meta.database_name_changed,
+            &meta.database_description_changed,
+            &meta.default_username_changed,
+            &meta.master_key_changed,
+            &meta.recyclebin_changed,
+            &meta.entry_templates_group_changed,
+            &meta.settings_changed,
+        ]
+        .iter()
+        .any(|t| late(**t))
+        || meta.custom_data.values().any(|i| late(i.last_modification_time))
+}
+
+/// What a time belongs to, for the objects whose clamping the merge needs to know.
+#[derive(Clone, Copy)]
+enum Subject {
+    Entry(EntryId),
+    Group(GroupId),
+    Other,
+}
+
+/// What [clamp_future_times] changed.
+struct Clamped {
+    /// The source with the times set.
+    db: Database,
+    /// The entries and groups whose modification time was set: their time is not the source's, so
+    /// a merge does not take it over when nothing else differs.
+    entries: HashSet<EntryId>,
+    groups: HashSet<GroupId>,
 }
 
 /// A copy of `source` in which every time later than `now` and 24 hours is `now`, or `None` if
 /// there is none. A source whose clock is wrong, or that was made to win every comparison, would
 /// otherwise beat every edit made after it (a deletion dated in the year 3000 deletes whatever is
-/// edited later). The count of such times and a warning are put in the log.
+/// edited later). The count of such times and a warning are put in the log. A time that the
+/// destination has just so for the same thing is not counted and not set (merging a file with
+/// itself changes nothing, however far in the future its times are).
 fn clamp_future_times(
     dest: &Database,
     source: &Database,
     now: NaiveDateTime,
     log: &mut MergeLog,
-) -> Option<Database> {
+) -> Option<Clamped> {
     let limit = now + chrono::Duration::hours(FUTURE_LIMIT_HOURS);
-    let count = count_future_times(source, dest, limit);
+    let late = |time: Option<NaiveDateTime>, there: Option<NaiveDateTime>| {
+        time.is_some_and(|time| time > limit) && time != there
+    };
+    // The usual case has nothing in the future at all: look without a copy of the database.
+    if !any_time_after(source, limit) {
+        return None;
+    }
+    let mut clamped = source.clone();
+    let mut count = 0;
+    let (mut entries, mut groups) = (HashSet::new(), HashSet::new());
+    visit_times(&mut clamped, dest, &mut |time, there, subject| {
+        if late(*time, there) {
+            *time = Some(now);
+            count += 1;
+            match subject {
+                Subject::Entry(id) => {
+                    entries.insert(id);
+                }
+                Subject::Group(id) => {
+                    groups.insert(id);
+                }
+                Subject::Other => {}
+            }
+        }
+    });
     if count == 0 {
         return None;
     }
@@ -541,9 +638,11 @@ fn clamp_future_times(
     log.warnings.push(format!(
         "{count} time(s) of the source are more than {FUTURE_LIMIT_HOURS} hours in the future and were taken as {now}."
     ));
-    let mut clamped = source.clone();
-    set_future_times(&mut clamped, dest, limit, now);
-    Some(clamped)
+    Some(Clamped {
+        db: clamped,
+        entries,
+        groups,
+    })
 }
 
 // ---- helpers ---------------------------------------------------------------------------------
@@ -654,10 +753,8 @@ fn merge_tree(
         let Some(entry) = dest.entries.get(&id) else {
             continue;
         };
-        if !options.unchanged_in_destination.contains(&id) && !deletion_wins(deleted, last_touch(&entry.times))
-        {
-            // changed after it was deleted: it stays (unless it is known to be as it was when the
-            // other side deleted it, whatever the times say)
+        if !deletion_wins(deleted, last_touch(&entry.times)) {
+            // touched after it was deleted: it stays
             continue;
         }
         if let Some(entry) = dest.entry_mut(id) {
@@ -676,13 +773,10 @@ fn merge_tree(
         .copied()
         .filter(|id| !dest.entries.contains_key(id))
         .filter(|id| {
-            source.entries.get(id).is_some_and(|entry| {
-                if options.unchanged_in_source.contains(id) && dest.deleted_objects.contains_key(&id.uuid()) {
-                    // the destination deleted it, the source did not change it since
-                    return false;
-                }
-                !is_deleted_by(&dest.deleted_objects, id.uuid(), last_touch(&entry.times))
-            })
+            source
+                .entries
+                .get(id)
+                .is_some_and(|entry| !is_deleted_by(&dest.deleted_objects, id.uuid(), last_touch(&entry.times)))
         })
         .collect();
     let mut add_groups: HashSet<GroupId> = source_groups
@@ -787,7 +881,7 @@ fn merge_tree(
     }
 
     // the groups on both sides
-    merge_groups(dest, source, &source_groups, log);
+    merge_groups(dest, source, &source_groups, &touched.clamped_groups, log);
 
     // The deletion of a group is decided on the tree that is left, the same way from both sides:
     // a group that one side deleted goes if it is empty now, the ones furthest down first, so
@@ -873,7 +967,13 @@ fn add_group(dest: &mut Database, source: &Group, log: &mut MergeLog) {
 }
 
 /// Merge the groups the two databases have in common: their settings, and where they are.
-fn merge_groups(dest: &mut Database, source: &Database, source_groups: &[GroupId], log: &mut MergeLog) {
+fn merge_groups(
+    dest: &mut Database,
+    source: &Database,
+    source_groups: &[GroupId],
+    clamped: &HashSet<GroupId>,
+    log: &mut MergeLog,
+) {
     // where the groups go: a group has the parent that the side with the newer location change
     // says; the other side's parent is the second choice
     struct Place {
@@ -1023,6 +1123,14 @@ fn merge_groups(dest: &mut Database, source: &Database, source_groups: &[GroupId
                         "Group {} was changed on both sides at the same time {}; kept the destination's version.",
                         id, here_modified,
                     ));
+                }
+            }
+            Ordering::Less if !have_groups_diverged(here, there) && has_the_same_expiry(here, there) => {
+                // newer by time and the same in everything else: nothing to copy and nothing
+                // happened; the time is raised unless it is one that was set to now (a merge of
+                // the same file would raise it again every time)
+                if !clamped.contains(&id) {
+                    here.times.last_modification = there.times.last_modification;
                 }
             }
             Ordering::Less => {
@@ -1202,18 +1310,20 @@ fn merge_entry(
     let here_history = here.history.clone().unwrap_or_default();
     let there_history = source.history.clone().unwrap_or_default();
     let differ = touched.digests.states_differ(dest, &before, &source);
-    // Only one side changed the entry since the version both started from, if the caller knows:
-    // then that side's version is the entry, whatever the times say, and there is no loser.
-    let dest_unchanged = options.unchanged_in_destination.contains(&id);
-    let source_unchanged = options.unchanged_in_source.contains(&id);
-    let one_side_changed = differ && dest_unchanged != source_unchanged;
-    let source_wins = if one_side_changed {
-        dest_unchanged
+    // The times decide who wins, always. What the caller knows of the version both started from
+    // only decides how the loser is treated: if the loser's side has not changed the entry since,
+    // and the winner is strictly newer, the loser is just the version that the winner was
+    // edited from (or one that was edited since), and no conflict.
+    // (a time that was set to now is no reason to take the source's version when nothing differs)
+    let source_wins = there_modified > here_modified && (differ || !touched.clamped_entries.contains(&id));
+    let loser_unchanged = if source_wins {
+        options.unchanged_in_destination.contains(&id)
     } else {
-        there_modified > here_modified
+        options.unchanged_in_source.contains(&id)
     };
+    let plain_update = differ && loser_unchanged && there_modified != here_modified;
 
-    if there_modified == here_modified && differ && !one_side_changed {
+    if there_modified == here_modified && differ {
         // Both sides changed the entry within the same second (timestamps have no finer
         // resolution), or one side changed it without updating the timestamp. There is no
         // telling which change is newer: keep the destination's, and file the source's in the
@@ -1247,15 +1357,15 @@ fn merge_entry(
             .then_some(digest)
     });
     let in_history = held_as.is_some();
-    let loser_differs = differ && !in_history && !one_side_changed;
-    if differ && !one_side_changed {
+    let loser_differs = differ && !in_history;
+    if differ && !plain_update {
         // the limits of the history do not take away the version that lost, nor the one of the
         // winner's history that stands for it
         let protected = touched.protected.entry(id).or_default();
         protected.push(loser_digest);
         protected.extend(held_as);
     }
-    let represented = !differ || in_history || one_side_changed;
+    let represented = !differ || in_history || plain_update;
 
     // the history: both united, with the loser filed
     let mut history = if source_wins || !history_covers(&touched.digests, dest, &here_history, &there_history) {
@@ -1894,6 +2004,10 @@ fn is_earlier(a: Option<NaiveDateTime>, b: Option<NaiveDateTime>) -> bool {
         (Some(_), None) => true,
         (None, _) => false,
     }
+}
+
+fn has_the_same_expiry(a: &Group, b: &Group) -> bool {
+    a.times.expiry == b.times.expiry && a.times.expires == b.times.expires
 }
 
 fn have_groups_diverged(a: &Group, b: &Group) -> bool {
@@ -4532,6 +4646,9 @@ mod merge_tests {
     /// order, has no two identical versions, and has every distinct version of either history.
     #[test]
     fn test_merge_history_random_histories() {
+        // the clock is pinned (where it can be): nothing here may depend on the wall clock
+        #[cfg(feature = "test_clock")]
+        Times::set_test_clock(Some(at(20_000)));
         let mut base = create_test_database();
         let mut attachment_ids = Vec::new();
         let mut icon_ids = Vec::new();
