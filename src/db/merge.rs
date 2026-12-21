@@ -132,14 +132,17 @@ pub struct MergeLog {
 #[non_exhaustive]
 pub struct MergeOptions {
     /// For the settings that have no time of their own (see [`Database::merge`]), take the
-    /// source's also when its settings time is not newer than the destination's (equal, or not
-    /// known on either side). A destination that has no changes of its own sets this, so that it
-    /// ends up as the source has it.
+    /// source's also when its settings time is equal to the destination's (two unknown times are
+    /// equal). If only the source's time is unknown, the destination's settings stay; if only
+    /// the destination's is unknown, the source's are taken, with or without this. A destination
+    /// that has no changes of its own sets this, so that it ends up as the source has it.
     pub prefer_source_settings_on_tie: bool,
 
     /// Entries of the destination that are known to be unchanged since the common ancestor of
     /// the two databases (the version both started from), which the caller knows because it
-    /// keeps what it read or wrote last. For such an entry nothing is the destination's own to
+    /// keeps what it read or wrote last (see [`Database::current_state_digests`]: what counts as
+    /// a change is a change of the contents or of the expiry, not of the times, the place or the
+    /// history). For such an entry nothing is the destination's own to
     /// keep: when the source's current version differs, it simply becomes the entry, whatever
     /// the times say; the old version is **not** filed as the loser of a conflict (it is in the
     /// history if the source's history holds it, as for any edit), no conflict is reported, the
@@ -259,8 +262,10 @@ impl Database {
     ///   one. The settings without a time of their own (history limits, memory protection,
     ///   maintenance history days, master key change recommendation and requirement, colour)
     ///   follow the time of the settings (`settings_changed`): the source's are taken when that
-    ///   is newer, and also when it is equal or unknown if
-    ///   [`MergeOptions::prefer_source_settings_on_tie`] is set. **The master key and the
+    ///   is newer, also when the destination's time is not known and the source's is, and also
+    ///   when the two are equal (both unknown count as equal) if
+    ///   [`MergeOptions::prefer_source_settings_on_tie`] is set. When only the source's time is
+    ///   not known, the destination's settings stay. **The master key and the
     ///   configuration (key derivation, cipher, compression) are not touched**; a caller that
     ///   wants the source's configuration copies `config` itself. Which group was last selected
     ///   and the like are cleared if the group is gone. Custom icons are united; one that an
@@ -1677,9 +1682,10 @@ fn merge_meta(dest_db: &mut Database, source_db: &Database, options: &MergeOptio
 
     let dest = &mut dest_db.meta;
     // The settings that have no time of their own go with the time of the settings: the source's
-    // are taken when that is newer, and, when the times are equal or not known, if the options
-    // say so (a destination without changes of its own). Where the destination's time is newer,
-    // its settings stay.
+    // are taken when that is newer (an unknown time is older than any known one), and, when the
+    // times are equal (two unknown ones are), if the options say so (a destination without
+    // changes of its own). Where the destination's time is newer or only the source's is
+    // unknown, its settings stay.
     let take_settings = source.settings_changed > dest.settings_changed
         || (dest.settings_changed <= source.settings_changed && options.prefer_source_settings_on_tie);
 

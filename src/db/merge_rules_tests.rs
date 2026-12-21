@@ -2740,7 +2740,9 @@ fn a_move_far_in_the_future_is_taken_as_now() {
     assert_eq!(entry(&m, E1).times.location_changed, Some(at(7000)));
 }
 
-/// Times of the meta data, of groups, of versions and of custom data are counted too, and what is
+/// Times of the meta data, of groups, of deletion records and of custom data of the meta data are
+/// counted too (those of history versions and of entries' custom data are not: see
+/// `history_versions_and_custom_data_of_the_source_keep_their_times`), and what is
 /// clamped is not counted again.
 #[test]
 fn every_time_that_is_compared_is_clamped() {
