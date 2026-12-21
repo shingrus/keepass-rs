@@ -3471,6 +3471,38 @@ fn protected_versions_are_not_trimmed_by_a_later_merge() {
     assert!(same == plain);
 }
 
+/// `Debug` of the log, the options and the versions shows counts, never a digest.
+#[test]
+fn debug_text_holds_no_digest() {
+    let digest = [201u8; 32];
+    let mut base = standard();
+    base.meta.history_max_items = Some(2);
+    let mut dest = base.clone();
+    edit(&mut dest, E1, "unseen", 15);
+    let mut source = base.clone();
+    edit(&mut source, E1, "stale", 20);
+    let options = MergeOptions::default()
+        .unchanged_in_destination(ids(&[E1]))
+        .protected_versions(HashMap::from([(eid(E1), HashSet::from([digest]))]));
+    let (m, log) = merged_with(&dest, &source, &options);
+    assert_eq!(log.filed_destination_versions.len(), 1);
+    let mut versions = m.entry_versions(&ids(&[E1]));
+    versions.get_mut(&eid(E1)).unwrap().history.insert(digest);
+    let own = log.filed_destination_versions[0].1;
+    for text in [
+        format!("{log:?}"),
+        format!("{options:?}"),
+        format!("{versions:?}"),
+    ] {
+        // (a digest would print as a list of its bytes)
+        assert!(!text.contains("201"), "{text}");
+        let first_bytes = format!("{}", own[0]);
+        assert!(!text.contains(&format!("[{first_bytes}, {}", own[1])), "{text}");
+    }
+    assert!(format!("{options:?}").contains("1 versions of 1 entries"));
+    assert!(format!("{log:?}").contains("filed_destination_versions: 1"));
+}
+
 /// An entry in `ignore_entry_contents` keeps its contents and history; its place is still merged.
 #[test]
 fn ignored_entries_keep_their_contents_and_history_but_move() {
@@ -3500,7 +3532,6 @@ fn entry_versions_name_the_current_version_and_the_history() {
     let v = &versions[&eid(E1)];
     assert_eq!(v.history.len(), 2);
     assert!(!v.history.contains(&v.current));
-    assert!(!v.implausible);
     assert!(db.implausible_entries().is_empty());
     // the current version, once it is a version of the history, has the same digest
     edit(&mut db, E1, "three", 19);
@@ -3511,7 +3542,6 @@ fn entry_versions_name_the_current_version_and_the_history() {
         db.entry_mut(eid(E1)).unwrap().times.last_modification = Some(at(YEAR_3000));
     });
     clocked(100, || {
-        assert!(db.entry_versions(&ids(&[E1]))[&eid(E1)].implausible);
         assert_eq!(db.implausible_entries(), ids(&[E1]));
     });
 }

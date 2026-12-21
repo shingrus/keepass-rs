@@ -108,8 +108,9 @@ pub enum MergeError {
     DifferentRoots(GroupId, GroupId),
 }
 
-/// Record of everything a merge changed, returned by [`Database::merge`].
-#[derive(Debug, Default, Clone)]
+/// Record of everything a merge changed, returned by [`Database::merge`]. `Debug` shows the
+/// number of filed versions, not their digests.
+#[derive(Default, Clone)]
 pub struct MergeLog {
     /// Non-fatal issues encountered during the merge.
     pub warnings: Vec<String>,
@@ -137,19 +138,42 @@ pub struct MergeLog {
     pub filed_destination_versions: Vec<(EntryId, [u8; 32])>,
 }
 
-/// The versions of one entry, by digest: see [`Database::entry_versions`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+impl std::fmt::Debug for MergeLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MergeLog")
+            .field("warnings", &self.warnings)
+            .field("events", &self.events)
+            .field("unplaced", &self.unplaced)
+            .field("implausible_times", &self.implausible_times)
+            .field(
+                "filed_destination_versions",
+                &self.filed_destination_versions.len(),
+            )
+            .finish()
+    }
+}
+
+/// The versions of one entry, by digest: see [`Database::entry_versions`]. `Debug` shows the
+/// number of versions, not their digests.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EntryVersions {
     /// The digest of the entry as it is now, as a version of its history would be.
     pub current: [u8; 32],
     /// The digests of the versions in its history.
     pub history: HashSet<[u8; 32]>,
-    /// The modification time of the entry lies more than 24 hours in the future.
-    pub implausible: bool,
 }
 
-/// What a merge is asked to do beyond the rules that apply always.
-#[derive(Debug, Default, Clone)]
+impl std::fmt::Debug for EntryVersions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntryVersions")
+            .field("history", &self.history.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a merge is asked to do beyond the rules that apply always. `Debug` shows the number of
+/// protected versions, not their digests.
+#[derive(Default, Clone)]
 #[non_exhaustive]
 pub struct MergeOptions {
     /// For the settings that have no time of their own (see [`Database::merge`]), take the
@@ -201,11 +225,35 @@ pub struct MergeOptions {
     /// applied at all.
     pub protected_versions: HashMap<EntryId, HashSet<[u8; 32]>>,
 
-    /// Entries of which this merge leaves the contents and the history exactly as the
-    /// destination has them, whatever the source has (their place is still merged). For a caller
-    /// that asks "would the source change anything?" and knows that, for these entries, nothing
-    /// that the source has is worth writing.
+    /// **FOR PROBES ONLY: never use this in a merge whose result is kept.** Entries of which
+    /// this merge leaves the contents and the history exactly as the destination has them,
+    /// whatever the source has (their place is still merged): what the source has of them is
+    /// thrown away. For a caller that merges into a throw-away copy to ask "would the source
+    /// change anything?" and knows that, for these entries, nothing that the source has is
+    /// worth writing.
     pub ignore_entry_contents: HashSet<EntryId>,
+}
+
+impl std::fmt::Debug for MergeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MergeOptions")
+            .field(
+                "prefer_source_settings_on_tie",
+                &self.prefer_source_settings_on_tie,
+            )
+            .field("unchanged_in_destination", &self.unchanged_in_destination)
+            .field("unchanged_in_source", &self.unchanged_in_source)
+            .field(
+                "protected_versions",
+                &format_args!(
+                    "{} versions of {} entries",
+                    self.protected_versions.values().map(HashSet::len).sum::<usize>(),
+                    self.protected_versions.len()
+                ),
+            )
+            .field("ignore_entry_contents", &self.ignore_entry_contents)
+            .finish()
+    }
 }
 
 impl MergeOptions {
@@ -294,7 +342,10 @@ impl Database {
     ///   version alone exceeds) the history is over the limit after the merge. That is all the
     ///   protection there is: **the loser is in the destination's history right after the merge**
     ///   (and so in a file saved then); from then on the limits apply to it like to any version,
-    ///   so a later merge or edit, on this database or on another that has it, can remove it. A
+    ///   so a later merge or edit, on this database or on another that has it, can remove it
+    ///   (a later writer whose own history fills the limit, a stale database with at least as
+    ///   many later edits of the entry as the limit allows versions, trims it like any version:
+    ///   accepted). A
     ///   history that is over the limits when a merge adds nothing to it has them applied too
     ///   (without any protection), so that the two directions of a merge agree. With equal
     ///   modification times and different content the destination's version stays and the
@@ -374,6 +425,14 @@ impl Database {
     ///   warning; merging an identical copy, or a file re-saved without a change, gives an empty
     ///   log whatever the dates are. The times of history versions and of the custom data of
     ///   entries and groups are not compared: they are what makes a version the same version.
+    ///
+    ///   **Consequences that are accepted, not rules to change.** A version dated in the future
+    ///   that later becomes plausible wins over the edits made in between (they are in the
+    ///   history); a database whose clock is far ahead has its edits distrusted by every other
+    ///   one until the date passes; and a third database that last read an older version keeps
+    ///   that older version as the entry against the unbelieved one (the believable newer edit
+    ///   is in the history of the other, not the entry), and a caller that writes it back
+    ///   writes that older version as the entry, with the newer one in its history.
     /// * **Attachments** are matched by their content: every version of every entry keeps exactly
     ///   the data it had, with its protection flag, and the pool of the result holds no item that
     ///   nothing refers to.
@@ -420,7 +479,6 @@ impl Database {
     /// ones made by the same version of this library.
     pub fn entry_versions(&self, ids: &HashSet<EntryId>) -> HashMap<EntryId, EntryVersions> {
         let digests = Digests::default();
-        let horizon = Horizon::new(Times::now());
         ids.iter()
             .filter_map(|id| self.entries.get(id).map(|entry| (*id, entry)))
             .map(|(id, entry)| {
@@ -433,7 +491,6 @@ impl Database {
                 let versions = EntryVersions {
                     current: digests.version(self, entry),
                     history,
-                    implausible: horizon.is_implausible(entry.times.last_modification),
                 };
                 (id, versions)
             })
